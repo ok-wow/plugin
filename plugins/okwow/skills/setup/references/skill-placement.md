@@ -124,6 +124,11 @@ passes through.
 
 Let the user move or drop rows before they approve.
 
+An approval covers each row as it was shown. For each approved row, keep a
+snapshot: for a skill already in okWOW, its `version`, its `in`, its text
+and its file list from the `fetch` you read it with; for a local file, its
+text. Every write in step 6 checks against that snapshot.
+
 ## 6. Save and move
 
 - **New organization or space skill**: upload the file rather than retyping
@@ -147,12 +152,22 @@ Let the user move or drop rows before they approve.
   separately. To keep a local pointer, see "A skill pointer" in
   `references/agent-instructions.md`.
 - **Existing skill**: `update_content` with its `id`, the `version` from the
-  list, `fetch` or the last receipt, and `in` set to the new place (or
-  `content` to replace its text). It keeps its id. A stale `version` writes
-  nothing: fetch again and retry once.
+  approved snapshot (or, for a skill you just staged, from your own
+  receipt), and `in` set to the new place (or `content` to replace its
+  text). It keeps its id.
+- **Changed since approval**: a stale `version` means someone edited the
+  skill after the user approved its row, and the refusal wrote nothing. Never
+  just retry with the new version. `fetch` it and compare its text, files
+  and `in` with the snapshot. If all three match, the approved row still
+  holds: write once with the fetched version. If anything differs, run the
+  step 2 checks again, show the changed row (what changed, and who would
+  gain or lose access now), and write only after the user approves it
+  again. Treat a local file the same way: if its text no longer matches the
+  snapshot when you upload it, show the change and ask again.
 - **Time-outs**: a retried `create_content` with the same upload returns the
   item it became. After a timed-out move, `fetch` the skill; if its `in` is
-  already the target, count it as done.
+  already the target, count it as done; otherwise compare it with the
+  snapshot as above before writing again.
 - `duplicate: true` means okWOW already had it: count it as skipped, not as
   an error. On a refusal, keep going and report it at the end with its
   message.
