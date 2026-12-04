@@ -1,0 +1,1 @@
+{"code": "await fetch(url, { credentials: 'include' }); // see injectStorageToken.ts:115, apiKey: getKey()", "type": "token: string", "version": "jsonwebtoken: ^9.x", "member": "apiKey: config.apiKey"}
