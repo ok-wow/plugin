@@ -702,15 +702,14 @@ class Rule:
     """One shape of secret, as gitleaks keeps them. The secret is the `secret` group, else the rule's `group`,
     else the first group that matched, else the whole match; only it becomes the mark, so a reader still sees
     what it was for. A rule with keywords runs only on text that holds one of them, lower-cased. A secret at or
-    under the rule's entropy, one an allowlist covers, or one `keep` takes for code is left as it is."""
+    under the rule's entropy, or one an allowlist covers, is left as it is."""
 
     label: str
     pattern: re.Pattern[str]
     keywords: tuple[str, ...] = ()
     group: int = 0
     floor: float = 0.0
-    allow: tuple[Allow, ...] = ()
-    keep: Callable[[str, str], bool] | None = None  # given the secret's name and value: is it code, not a secret
+    allow: tuple[Allow | NamedCode, ...] = ()
 
     def span(self, match: re.Match[str]) -> tuple[int, int]:
         if "secret" in self.pattern.groupindex:
@@ -723,11 +722,7 @@ class Rule:
         whole = match.group(0)
         start, end = self.span(match)
         secret = match.string[start:end]
-        if (
-            (self.floor and entropy(secret) <= self.floor)
-            or any(a.allows(match, secret) for a in self.allow)
-            or (self.keep and self.keep(match.group("name"), secret))
-        ):
+        if (self.floor and entropy(secret) <= self.floor) or any(a.allows(match, secret) for a in self.allow):
             return whole
         return whole[: start - match.start()] + self.mark + whole[end - match.start():]
 
@@ -736,31 +731,36 @@ class Rule:
         return f"[REDACTED {self.label}]" if self.label else "[REDACTED]"
 
 
-def rule(label: str, regex: str, *keywords: str, keep: Callable[[str, str], bool] | None = None) -> Rule:
-    return Rule(label, re.compile(regex), keywords, keep=keep)
+def rule(label: str, regex: str, *keywords: str, allow: tuple[NamedCode, ...] = ()) -> Rule:
+    return Rule(label, re.compile(regex), keywords, allow=allow)
 
 
 _PASSWORD_NAME = r"[A-Za-z0-9_.-]*(?:passw(?:or)?d|passwd)[A-Za-z0-9_.-]*"
 _SECRET_NAME = r"[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth[_-]?key|client[_-]?secret|dsn|webhook)[A-Za-z0-9_.-]*"
-# What a value named like a token holds when it is code: a type or a keyword (`token: string`, `credentials:
-# 'include'`), a variable, member access, a call or a generic (`config.apiKey`, `getKey()`, `list[str]`), a
-# placeholder (`{token}`, `<key>`, `${API_KEY}`) or a line range. These made most of the cuts in 150 real sessions.
-# Shape, not entropy: a short secret can never score high (8 characters reach 3.0 bits at most), and a person's
-# secret scores low. A secret made of letters alone (`supersecret`) reads like a word, so it is sent when it sits
-# under a lower-case name; under a SCREAMING_CASE name, as in a `.env` or `export`, a value is always a secret.
-# Passwords are never code: people choose them, so they read like words (`hunter2hunter2`).
+# A value under a secret's name is code, not a secret, when it reads as code: a word, member access, a call or a
+# generic (`token: string`, `config.apiKey`, `getKey()`, `list[str]`), a placeholder (`${API_KEY}`, `{token}`,
+# `<key>`) or a line range. Words are whole: `getKey`, not `AbCdEf`, and a digit stands only on its own (`min(32)`).
+# A secret of words alone (`secret: supersecret`) is sent; under a SCREAMING_CASE name, as in a `.env`, a value is
+# always a secret. Passwords are never code: people choose them, so they read like words.
+_WORD = r"(?:_?[a-z]+(?:[A-Z][a-z]{2,}|_[a-z]+)*|[A-Z][a-z]+(?:[A-Z][a-z]{2,})*|[A-Z]+(?:_[A-Z]+)*)"
 _CODE_VALUE = re.compile(
-    r"(?:[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][\w$]*)*(?:[(\[<].*)?"  # identifier, member access, call, generic
-    r"|\$\{?[A-Za-z_]\w*\}?|\$\(.*|\{\{?\s*[\w.]+\s*\}?\}|<[\w .-]+>"  # $VAR, ${VAR}, $(…), {x}, {{ x }}, <x>
-    r"|\d+(?:[-:]\d+)+"  # a line range or position
-    r")[`).:\]}]*"  # the prose or code it ends
+    rf"(?:{_WORD}(?:[.()\[\]<>,|?]+(?:{_WORD}|\d+))*"
+    rf"|\${_WORD}|\$\{{{_WORD}\}}|\$\([a-z].*|\{{\{{\s*[\w.]+\s*\}}\}}|\{{[\w.]+\}}|<[\w .-]+>"
+    r"|\d{1,5}[-:]\d{1,5}"
+    r")[.()\[\]<>,|?`:}]*"
 )
-_ENV_NAME = re.compile(r"[A-Z0-9_]*[A-Z][A-Z0-9_]*")
 
 
 def named_code(name: str, value: str) -> bool:
     """Whether a value under a secret's name is code rather than the secret itself."""
-    return not _ENV_NAME.fullmatch(name) and bool(_CODE_VALUE.fullmatch(value))
+    return not name.isupper() and bool(_CODE_VALUE.fullmatch(value))
+
+
+class NamedCode:
+    """The named-secret rule's allowlist: code under a secret's name, which the rule's `name` group holds."""
+
+    def allows(self, match: re.Match[str], secret: str) -> bool:
+        return named_code(match.group("name"), secret)
 
 
 RULES: tuple[Rule, ...] = (
@@ -803,7 +803,7 @@ RULES: tuple[Rule, ...] = (
              r"(?P<secret>[^\s'\"]{4,})", "--"),
     rule("", rf"(?im)\b{_PASSWORD_NAME}(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})", "pass"),
     rule("", rf"(?im)\b(?P<name>{_SECRET_NAME})(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})",
-         "secret", "token", "key", "credential", "dsn", "webhook", keep=named_code),
+         "secret", "token", "key", "credential", "dsn", "webhook", allow=(NamedCode(),)),
 )
 
 # Structured output is scrubbed by key, as Sentry's EventScrubber does: the value under a key that names a secret,
