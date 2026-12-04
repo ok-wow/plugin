@@ -702,7 +702,7 @@ class Rule:
     """One shape of secret, as gitleaks keeps them. The secret is the `secret` group, else the rule's `group`,
     else the first group that matched, else the whole match; only it becomes the mark, so a reader still sees
     what it was for. A rule with keywords runs only on text that holds one of them, lower-cased. A secret at or
-    under the rule's entropy, or one an allowlist covers, is left as it is."""
+    under the rule's entropy, one an allowlist covers, or one `keep` takes for code is left as it is."""
 
     label: str
     pattern: re.Pattern[str]
@@ -710,6 +710,7 @@ class Rule:
     group: int = 0
     floor: float = 0.0
     allow: tuple[Allow, ...] = ()
+    keep: Callable[[str, str], bool] | None = None  # given the secret's name and value: is it code, not a secret
 
     def span(self, match: re.Match[str]) -> tuple[int, int]:
         if "secret" in self.pattern.groupindex:
@@ -722,7 +723,11 @@ class Rule:
         whole = match.group(0)
         start, end = self.span(match)
         secret = match.string[start:end]
-        if (self.floor and entropy(secret) <= self.floor) or any(a.allows(match, secret) for a in self.allow):
+        if (
+            (self.floor and entropy(secret) <= self.floor)
+            or any(a.allows(match, secret) for a in self.allow)
+            or (self.keep and self.keep(match.group("name"), secret))
+        ):
             return whole
         return whole[: start - match.start()] + self.mark + whole[end - match.start():]
 
@@ -731,16 +736,33 @@ class Rule:
         return f"[REDACTED {self.label}]" if self.label else "[REDACTED]"
 
 
-def rule(label: str, regex: str, *keywords: str, floor: float = 0.0) -> Rule:
-    return Rule(label, re.compile(regex), keywords, floor=floor)
+def rule(label: str, regex: str, *keywords: str, keep: Callable[[str, str], bool] | None = None) -> Rule:
+    return Rule(label, re.compile(regex), keywords, keep=keep)
 
 
 _PASSWORD_NAME = r"[A-Za-z0-9_.-]*(?:passw(?:or)?d|passwd)[A-Za-z0-9_.-]*"
 _SECRET_NAME = r"[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth[_-]?key|client[_-]?secret|dsn|webhook)[A-Za-z0-9_.-]*"
-# Bits per character a value named like a token must pass to be cut: below it are code (`credentials: 'include'`,
-# `fooToken.ts:115`) and placeholders, which made 6 of 10 cuts in 150 real sessions. Passwords have no floor: people
-# choose them, so they score low (`hunter2hunter2` is 2.8).
-NAMED_SECRET_FLOOR = 3.0
+# What a value named like a token holds when it is code: a type or a keyword (`token: string`, `credentials:
+# 'include'`), a variable, member access, a call or a generic (`config.apiKey`, `getKey()`, `list[str]`), a
+# placeholder (`{token}`, `<key>`, `${API_KEY}`) or a line range. These made most of the cuts in 150 real sessions.
+# Shape, not entropy: a short secret can never score high (8 characters reach 3.0 bits at most), and a person's
+# secret scores low. A secret made of letters alone (`supersecret`) reads like a word, so it is sent when it sits
+# under a lower-case name; under a SCREAMING_CASE name, as in a `.env` or `export`, a value is always a secret.
+# Passwords are never code: people choose them, so they read like words (`hunter2hunter2`).
+_CODE_VALUE = re.compile(
+    r"(?:[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][\w$]*)*(?:[(\[<].*)?"  # identifier, member access, call, generic
+    r"|\$\{?[A-Za-z_]\w*\}?|\$\(.*|\{\{?\s*[\w.]+\s*\}?\}|<[\w .-]+>"  # $VAR, ${VAR}, $(…), {x}, {{ x }}, <x>
+    r"|\d+(?:[-:]\d+)+"  # a line range or position
+    r")[`).:\]}]*"  # the prose or code it ends
+)
+_ENV_NAME = re.compile(r"[A-Z0-9_]*[A-Z][A-Z0-9_]*")
+
+
+def named_code(name: str, value: str) -> bool:
+    """Whether a value under a secret's name is code rather than the secret itself."""
+    return not _ENV_NAME.fullmatch(name) and bool(_CODE_VALUE.fullmatch(value))
+
+
 RULES: tuple[Rule, ...] = (
     rule("PRIVATE KEY", r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "private key-----"),
     rule("PRIVATE KEY", r"\bAGE-SECRET-KEY-1[0-9A-Z]{58}\b", "age-secret-key-1"),
@@ -780,13 +802,13 @@ RULES: tuple[Rule, ...] = (
     rule("", r"(?i)--(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key|access-?key|auth)[=\s]+['\"]?"
              r"(?P<secret>[^\s'\"]{4,})", "--"),
     rule("", rf"(?im)\b{_PASSWORD_NAME}(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})", "pass"),
-    rule("", rf"(?im)\b{_SECRET_NAME}(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})",
-         "secret", "token", "key", "credential", "dsn", "webhook", floor=NAMED_SECRET_FLOOR),
+    rule("", rf"(?im)\b(?P<name>{_SECRET_NAME})(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})",
+         "secret", "token", "key", "credential", "dsn", "webhook", keep=named_code),
 )
 
 # Structured output is scrubbed by key, as Sentry's EventScrubber does: the value under a key that names a secret,
 # and the value of an object shaped like a browser cookie (Playwright's storageState, a DevTools or extension
-# export), whatever the cookie is called. A key named like a token takes the same entropy floor as in text.
+# export), whatever the cookie is called. A key named like a token keeps code as in text.
 ALWAYS_SECRET_KEY = re.compile(rf"(?i){_PASSWORD_NAME}|cookie|session|authorization")
 SECRET_KEY = re.compile(rf"(?i){_SECRET_NAME}")
 COOKIE_KEYS = {"domain", "httpOnly", "hostOnly", "sameSite"}
@@ -805,7 +827,7 @@ def secret_values(value: Any) -> Iterator[str]:
             if isinstance(item, str) and len(item) >= 6 and (
                 ALWAYS_SECRET_KEY.fullmatch(key)
                 or (cookie and key == "value")
-                or (SECRET_KEY.fullmatch(key) and entropy(item) > NAMED_SECRET_FLOOR)
+                or (SECRET_KEY.fullmatch(key) and not named_code(key, item))
             ):
                 yield item
             else:
