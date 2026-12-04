@@ -90,6 +90,11 @@ class Fake:
         self.clients: dict[str, str] = {}
         # Live access tokens, by the client they were issued to.
         self.tokens: dict[str, str] = {}
+        # The one refresh token each client may still use: okWOW replaces it at every renewal.
+        self.refresh: dict[str, str] = {}
+        self.renewing = threading.Lock()
+        # How long a renewal takes, so that processes renewing together overlap.
+        self.renewal_seconds = 0.0
         # Every token grant: its type and the name of the client it was for.
         self.grants: list[tuple[str, str]] = []
         self.issued = 0
@@ -187,8 +192,10 @@ class Fake:
                 if path == "/token":
                     fields = dict(urllib.parse.parse_qsl(raw.decode()))
                     client_id = fields.get("client_id", "")
-                    fake.grants.append((fields.get("grant_type", ""), fake.clients.get(client_id, "")))
-                    if fields.get("grant_type") == "authorization_code":
+                    grant = fields.get("grant_type", "")
+                    renewal = grant == "refresh_token"
+                    fake.grants.append((grant, fake.clients.get(client_id, "")))
+                    if grant == "authorization_code":
                         issued = fake.codes.get(fields.get("code", ""))
                         verifier = fields.get("code_verifier", "").encode()
                         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).rstrip(b"=").decode()
@@ -197,13 +204,17 @@ class Fake:
                                 or issued["challenge"] != challenge):
                             return self.reply(400, {"error": "invalid_grant", "error_description": "bad code"})
                         issued["used"] = True
-                    if fields.get("grant_type") == "refresh_token" and not fake.refresh_ok:
-                        return self.reply(400, {"error": "invalid_grant"})
-                    fake.issued += 1
-                    token = f"access-{client_id}-{fake.issued}"
-                    fake.tokens[token] = client_id
-                    return self.reply(200, {"access_token": token, "refresh_token": f"refresh-{client_id}",
-                                            "expires_in": 3600})
+                    with fake.renewing:
+                        spent = fields.get("refresh_token") != fake.refresh.get(client_id)
+                        if renewal and (spent or not fake.refresh_ok):
+                            return self.reply(400, {"error": "invalid_grant"})
+                        fake.issued += 1
+                        token = f"access-{client_id}-{fake.issued}"
+                        fake.tokens[token] = client_id
+                        refresh = fake.refresh[client_id] = f"refresh-{client_id}-{fake.issued}"
+                    if renewal:
+                        time.sleep(fake.renewal_seconds)
+                    return self.reply(200, {"access_token": token, "refresh_token": refresh, "expires_in": 3600})
                 if path != "/mcp":
                     return self.reply(404, {})
                 token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
@@ -299,6 +310,10 @@ class Relay:
     def request(self, message_id: int, method: str, params: dict[str, Any] | None = None) -> Any:
         """Send a request and return the next line the server writes, parsed."""
         self.send({"jsonrpc": "2.0", "id": message_id, "method": method, **({"params": params} if params else {})})
+        return self.reply()
+
+    def reply(self) -> Any:
+        """The next line the server writes, parsed."""
         try:
             line = self.lines.get(timeout=30)
         except queue.Empty:
@@ -492,6 +507,10 @@ class Home:
     def token(self, agent: str = "claude") -> Path:
         return self.config / f"capture-token-{agent}.json"
 
+    def expire(self, agent: str = "claude") -> None:
+        saved = json.loads(self.token(agent).read_text())
+        self.token(agent).write_text(json.dumps({**saved, "expires_at": 0}))
+
     def stop(self) -> None:
         subprocess.run(["pkill", "-f", str(self.plugin)], check=False)
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -577,8 +596,7 @@ def main() -> int:
         shared = round_trip(home.relay("claude"))
         case("Claude Code's okWOW tools go through the relay with Claude Code's sign-in",
              not round_trip_error(fake, shared, "Claude Code"), round_trip_error(fake, shared, "Claude Code"))
-        saved = json.loads(home.token().read_text())
-        home.token().write_text(json.dumps({**saved, "expires_at": 0}))
+        home.expire()
         fake.grants.clear()
         relay = home.relay("claude")
         refreshed = relay.request(1, "initialize", INITIALIZE) or {}
@@ -767,6 +785,25 @@ def main() -> int:
              and all(c != "Claude Code" for _, c in fake.grants),
              {"reply": refused, "grants": fake.grants, "claude": round_trip_error(fake, still, "Claude Code")})
         home.capture("login", "--agent", "codex")
+
+        # Each open session runs a relay of its own, with watchers and sweeps beside them, and
+        # they find the sign-in expired at the same moment. okWOW takes a refresh token once,
+        # so the app's processes take turns: one renews, the rest use what it saved.
+        home.expire()
+        fake.grants.clear()
+        fake.renewal_seconds = 1
+        relays = [home.relay("claude") for _ in range(4)]
+        try:
+            for relay in relays:
+                relay.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INITIALIZE})
+            together = [relay.reply() or {} for relay in relays]
+        finally:
+            for relay in relays:
+                relay.close()
+            fake.renewal_seconds = 0
+        case("an app's processes that find its sign-in expired together renew it once, and all go through",
+             fake.grants == [("refresh_token", "Claude Code")] and all("result" in reply for reply in together),
+             {"grants": fake.grants, "replies": together})
 
         # Gemini CLI runs only the relay: its first use opens its own sign-in.
         relay = home.relay("gemini")
@@ -1046,8 +1083,7 @@ def main() -> int:
              and oct(home.token("gemini").stat().st_mode & 0o777) == "0o600", sorted(saved))
         fake.reset()
         fake.grants.clear()
-        saved["expires_at"] = 0
-        home.token("gemini").write_text(json.dumps(saved))
+        home.expire("gemini")
         replies = round_trip(home.relay("gemini"))
         case("a headless sign-in refreshes like any other",
              fake.grants == [("refresh_token", "Gemini CLI")] and not round_trip_error(fake, replies, "Gemini CLI"),
