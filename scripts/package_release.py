@@ -1,4 +1,3 @@
-"""Build host-specific review packages from the shared plugin; never publish."""
 import argparse
 import hashlib
 import json
@@ -24,14 +23,13 @@ def main():
     gemini = json.loads((ROOT / 'gemini-extension.json').read_text())
     if gemini['version'] != version:
         parser.error('Gemini and plugin versions must agree')
-    # The package has no relay script: Gemini CLI signs in to the hosted server itself.
+    # EXTERNAL(Gemini CLI): signs in to an httpUrl MCP server itself, so no relay script
     gemini['mcpServers'] = {'okwow': {'httpUrl': 'https://api.okwow.ai/mcp'}}
     interface = json.loads((ROOT / 'submission/openai-interface.json').read_text())
     if not 0 < len(interface['shortDescription']) <= 30:
         parser.error('OpenAI subtitle must be 1–30 characters')
     shared = {'LICENSE': (ROOT / 'LICENSE').read_bytes(),
               'README.md': (ROOT / 'submission/knowledge-README.md').read_bytes()}
-    # Explicit inventory: local capture scripts/hooks and test fixtures are not web components.
     for skill in ('recall', 'save'):
         shared[f'skills/{skill}/SKILL.md'] = (PLUGIN / f'skills/{skill}/SKILL.md').read_bytes()
     shared['skills/save/references/tasks.md'] = (PLUGIN / 'skills/save/references/tasks.md').read_bytes()

@@ -1,4 +1,3 @@
-"""Exercise release archives at their host-facing boundary (stdlib only)."""
 import json
 from pathlib import Path
 import subprocess
@@ -27,7 +26,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert json.loads(archive.read('mcp.json'))['mcpServers']['okwow']['url'] == 'https://api.okwow.ai/mcp'
                 interface = data['extensions']['com.openai']['interface']
                 for icon in (interface['logo'], interface['composerIcon']):
-                    # OpenAI requires icon paths relative to the plugin root, starting with ./
+                    # EXTERNAL(OpenAI plugin manifest): icon paths are relative to
+                    # the plugin root and start with ./
                     assert icon.startswith('./'), f'Icon path must start with ./: {icon}'
                     assert archive.read(icon[2:]).startswith(b'\x89PNG\r\n\x1a\n')
                 assert 0 < len(interface['shortDescription']) <= 30

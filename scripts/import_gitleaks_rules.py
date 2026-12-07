@@ -26,8 +26,9 @@ POSIX = {"alnum": "A-Za-z0-9", "alpha": "A-Za-z", "digit": "0-9", "lower": "a-z"
          "xdigit": "0-9A-Fa-f", "space": r"\s", "word": r"\w", "punct": r"!-/:-@\[-`{-~"}
 
 
+# EXTERNAL(Go regexp): `(?i)` applies from where it stands to the end of its group;
+# Python's re only takes it at the start
 def scoped_flags(regex: str) -> str:
-    """Go applies `(?i)` from where it stands to the end of its group; Python only takes it at the start."""
     out, i, depth, in_class, opened = [], 0, 0, False, []
     while i < len(regex):
         c = regex[i]
@@ -45,7 +46,8 @@ def scoped_flags(regex: str) -> str:
             else:
                 out.append("[")
                 i += 1
-            if regex[i:i + 1] == "]":  # a leading ] is a literal
+            # EXTERNAL(RE2): a ] right after [ or [^ is a literal, not the class's end
+            if regex[i:i + 1] == "]":
                 out.append("]")
                 i += 1
             continue
@@ -98,7 +100,8 @@ def main() -> int:
         config = tomllib.loads(response.read().decode())
     rules = []
     for entry in config["rules"]:
-        if "regex" not in entry:  # matches a file's name only
+        # EXTERNAL(gitleaks): a rule without a regex matches a file's name only
+        if "regex" not in entry:
             continue
         rule = {"id": entry["id"], "regex": python_regex(entry["regex"]), "keywords": [k.lower() for k in entry.get("keywords", [])]}
         if entry.get("secretGroup"):
