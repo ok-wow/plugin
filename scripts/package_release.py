@@ -11,6 +11,8 @@ PLUGIN = ROOT / 'plugins/okwow'
 def encoded(value):
     return (json.dumps(value, indent=2) + '\n').encode()
 
+# TODO: add a check_release case that a run writes only the archives and SHA256SUMS
+# under --output, so that building review packages can never publish them
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--tag', required=True)

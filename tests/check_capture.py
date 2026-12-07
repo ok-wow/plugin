@@ -406,7 +406,9 @@ class Home:
         command = self.hooks[event][0]["hooks"][0]["command"]
         payload = {"hook_event_name": event, "session_id": session_id, "transcript_path": str(path), "cwd": str(cwd)}
         if app == "codex":
-            # EXTERNAL(Codex Desktop 0.166): sends these extra fields
+            # EXTERNAL(Codex): hooks also get fields like these; its hook schema fixes
+            # SessionEnd's reason to "other"
+            # TODO: send "reason": "other", so that the fixture matches what Codex sends
             payload.update({"SessionStart": {"source": "startup", "model": "gpt-5", "permission_mode": "default"},
                             "SessionEnd": {"reason": "exit"},
                             "Stop": {"turn_id": "t1", "last_assistant_message": "done", "stop_hook_active": False},
@@ -416,7 +418,8 @@ class Home:
             if project != "":
                 app_env["CLAUDE_PROJECT_DIR"] = str(project or cwd)
         else:
-            # EXTERNAL(Codex Desktop 0.166): sets these for plugin hooks
+            # EXTERNAL(Codex Desktop): seen in a 0.166 plugin hook's environment, not taken
+            # from its docs
             app_env = {"CLAUDE_PLUGIN_DATA": str(self.dir / "plugin-data"), "CODEX_SHELL": "1",
                        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "Codex Desktop"}
         return subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,

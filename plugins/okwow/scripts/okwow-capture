@@ -519,8 +519,8 @@ def login(url: str, agent: str) -> dict[str, Any]:
     listener = http.server.HTTPServer(("127.0.0.1", port), Callback)
     listener.timeout = 5
     print(f"Opening okWOW to sign in. If the browser does not open, visit:\n{authorize}\n", flush=True)
-    # EXTERNAL(webbrowser): open() can block until the browser command exits, and some
-    # exit only once the page is done, which needs the listener below
+    # EXTERNAL(CPython webbrowser): open() waits for a console or generic browser's
+    # command to exit
     threading.Thread(target=webbrowser.open, args=(authorize,), daemon=True).start()
     deadline = time.time() + 300
     try:
@@ -697,8 +697,9 @@ _CODE_VALUE = re.compile(
 )
 
 
-# TODO: pin `secret: supersecret` in tests/fixtures/kept.json, so that word-only values
-# under a lowercase secret name visibly go out unredacted (passwords and CAPS never)
+# TODO: record the owner's decision on this gap and pin it in tests/fixtures, so that a
+# value of plain words under a lowercase secret name (`secret: supersecret`) is not
+# sent by accident; under a password name or an all-caps name it is always cut
 def named_code(name: str, value: str) -> bool:
     return not name.isupper() and bool(_CODE_VALUE.fullmatch(value))
 
@@ -812,8 +813,9 @@ def allowlist(entry: Mapping[str, Any]) -> Allow:
     return Allow(entry["target"], tuple(re.compile(r, re.ASCII) for r in entry["regexes"]), tuple(entry["stopwords"]))
 
 
-# TODO: raise a named RedactionUnavailable from rules(), so that a missing rules file
-# can never turn into a session sent unredacted
+# TODO: add a check_redaction case that an unreadable gitleaks-rules.json sends nothing,
+# so that no caller ever catches this CaptureError around redact() and uploads the
+# session unredacted
 @functools.cache
 def rules() -> tuple[Rule, ...]:
     try:
@@ -956,7 +958,8 @@ class Session:
             if payload.get("call_id") in self._secret_calls:
                 payload["output"] = SECRETS_OMITTED
         elif item == "reasoning":
-            # EXTERNAL(Codex): a reasoning item is encrypted for the model that wrote it
+            # EXTERNAL(Codex): a reasoning item holds encrypted_content only its model
+            # can read, next to a plain summary list
             return None
         return entry
 
@@ -1213,6 +1216,9 @@ def sweep(idle_minutes: Optional[float] = None, only: Optional[str] = None) -> N
             _sweep(idle_minutes, only)
 
 
+# TODO: extract a never_raises(label) context manager for the bare BLE001 handlers in
+# _sweep, watch, memory_block, command_mcp and login's callback, so that catching every
+# error there reads as the rule: log it, never fail the user's session or the next upload
 def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
     for key, record in list(state()["sessions"].items()):
@@ -1291,8 +1297,12 @@ def ask_once(agent: str) -> bool:
 
 
 MEMORY_INDEX_URI = "okwow://memory/index/all"
-# EXTERNAL(Claude Code, Codex): each app limits what a session-start hook may add
+# EXTERNAL(Claude Code, Codex): a hook's added context is capped at 10,000 characters
+# in Claude Code and at 2,500 tokens by default in Codex; past the cap the model gets
+# a preview and a file path
 MEMORY_BLOCK_CHARS = 9_000
+# TODO: derive this from the 10 s hook timeout in hooks/hooks.json and the three requests
+# refresh_index makes, so that raising it cannot get the session-start hook killed
 FIRST_INDEX_TIMEOUT = 2.5
 # TODO: read MODES from skills/setup/references/agent-instructions.md, so that the two
 # wordings of the mode rules cannot drift apart
@@ -1419,6 +1429,8 @@ MEMORY_SWITCHES: dict[str, tuple[Callable[[], Path], Callable[[Path], Optional[b
 }
 
 
+# TODO: add a check_capture case that a hook whose work raises still exits 0 and prints
+# nothing, so that a bug in capture can never fail or hold up the user's session
 def hook() -> None:
     try:
         event = json.load(sys.stdin)
