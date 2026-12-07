@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Check that okwow-capture never uploads the secrets planted in a session.
-
-Runs `upload --dry-run` on a Claude Code and a Codex session planted with
-API keys, tokens, passwords, credentials in a URL and `.env` output, and fails
-if any planted value appears in what would be sent. Nothing leaves the
-machine. Run: python3 tests/check_redaction.py
-"""
 
 import json
 import os
@@ -18,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CAPTURE = ROOT / "plugins" / "okwow" / "scripts" / "okwow-capture"
 FIXTURES = ROOT / "tests" / "fixtures"
 REPO = "/tmp/okwow-capture-check/repo"
-# Fixture tokens carry an invisible separator so secret scanners skip them; it is removed before use.
+# EXTERNAL(gitleaks): no rule matches a token split by U+2063, so a commit can carry one
 SEPARATOR = "\u2063"
 
 
@@ -28,6 +21,7 @@ def fixture(name: str) -> str:
 
 def main() -> int:
     secrets = json.loads(fixture("planted-secrets.json"))
+    kept = json.loads(fixture("kept.json"))
     with tempfile.TemporaryDirectory() as home:
         Path(REPO).mkdir(parents=True, exist_ok=True)
         Path(home, "capture.json").write_text(
@@ -43,6 +37,10 @@ def main() -> int:
                 capture_output=True, text=True, env=env, check=True,
             ).stdout
             leaks = sorted(name for name, value in secrets.items() if value in sent)
+            cut = sorted(name for name, value in kept.items() if value not in sent)
+            if cut:
+                print(f"FAIL {harness}: code that holds no secret was redacted: {', '.join(cut)}")
+                failed = True
             if leaks:
                 print(f"FAIL {harness}: {len(leaks)} planted secrets would be uploaded: {', '.join(leaks)}")
                 failed = True

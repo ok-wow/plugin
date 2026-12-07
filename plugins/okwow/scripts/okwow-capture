@@ -22,10 +22,12 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import functools
 import hashlib
 import hmac
 import http.server
 import json
+import math
 import os
 import re
 import secrets
@@ -40,30 +42,24 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 PRODUCTION_SERVER = "https://api.okwow.ai/mcp"
-# One sign-in per app, named after it, for its okWOW tools and its session capture.
 AGENTS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI"}
-# The one sign-in every app once shared; removed once an app signs in on its own.
 LEGACY_CLIENT_NAME = "okWOW plugin"
 PROTOCOL_VERSION = "2025-06-18"
 DEFAULT_IDLE_MINUTES = 30
-# A sweep for one ended session waits this long for a running sweep. It runs
-# detached, so the hook's own timeout does not bound it; an upload can take this long.
 SWEEP_WAIT_SECONDS = 60
-# A watcher outlives a session no longer than this; SessionStart sweeps the rest.
 WATCH_HOURS = 24
 FORGET_DAYS = 30
 STRING_CHARS = 50_000
-# okWOW's limits on a session's start.
 FOLDER_MAX = 1024
 REPOSITORY_MAX = 512
 MAX_UPLOAD_BYTES = 40 * 1024 * 1024
-# A session file larger than this is not read at all.
 MAX_SESSION_BYTES = 512 * 1024 * 1024
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
@@ -83,15 +79,11 @@ class CaptureError(Exception):
     pass
 
 
-# --- files -------------------------------------------------------------------
-
-
 def private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 def check_owned(path: Path, private: bool = False) -> None:
-    """Refuse a file another user could have written, or, for a private one, read."""
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -136,8 +128,7 @@ def log(message: str) -> None:
 
 @contextlib.contextmanager
 def locked(blocking: bool = True, path: Path = LOCK_FILE, wait: float = 0) -> Iterator[bool]:
-    """Hold path's lock. Not blocking, it gives up at once, or after `wait` seconds."""
-    private_dir(STATE_DIR)
+    private_dir(path.parent)
     with open(path, "w") as f:
         deadline = time.time() + wait
         while True:
@@ -178,11 +169,7 @@ def server() -> str:
     return checked_server(resolve_server()[0])
 
 
-# --- http --------------------------------------------------------------------
-
-
 def checked_server(url: str) -> str:
-    """Capture talks to okWOW only: https on okwow.ai, or this machine for development."""
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
     if parts.scheme == "https" and (host == "okwow.ai" or host.endswith(".okwow.ai")):
@@ -193,14 +180,14 @@ def checked_server(url: str) -> str:
 
 
 def checked_endpoint(url: str) -> str:
-    """An endpoint okWOW handed out: https, or this machine when okWOW itself is local."""
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
     if parts.scheme == "https" and host:
         return url
     if parts.scheme == "http" and host in LOOPBACK and urllib.parse.urlsplit(server()).hostname in LOOPBACK:
         return url
-    # The path and query are left out: an upload URL carries its signature there.
+    # TODO: build this message with a shared origin_of(url) helper, so that a signed
+    # upload URL's path and query can never reach an error or the log
     raise CaptureError(f"Refusing to send to {parts.scheme}://{host}: not https")
 
 
@@ -239,16 +226,15 @@ def post_form(url: str, fields: dict[str, str]) -> dict[str, Any]:
     return data
 
 
-# --- tokens ------------------------------------------------------------------
-
-
 def token_file(agent: str) -> Path:
-    """Holds the app's connection; with the Keychain, its tokens live there instead."""
     return CONFIG_DIR / f"capture-token-{agent}.json"
 
 
+def token_lock(agent: str) -> Path:
+    return CONFIG_DIR / f"capture-token-{agent}.lock"
+
+
 def asked_file(agent: str) -> Path:
-    """Sign-in opens on its own once per app; this records that it did."""
     return CONFIG_DIR / f"capture-asked-{agent}"
 
 
@@ -266,7 +252,8 @@ def security(*args: str, stdin: Optional[str] = None) -> subprocess.CompletedPro
 
 def keychain_write(service: str, account: str, secret: dict[str, Any]) -> None:
     blob = base64.b64encode(json.dumps(secret).encode()).decode()
-    # Through stdin, so the tokens never appear in a process listing.
+    # TODO: rename to keychain_write_over_stdin, so that no edit passes the tokens as
+    # arguments, where a process listing shows them
     command = f'add-generic-password -U -s "{service}" -a "{account}" -w "{blob}"\n'
     security("-i", stdin=command)
     if keychain_read(service, account) != secret:
@@ -284,7 +271,6 @@ def keychain_read(service: str, account: str) -> dict[str, Any]:
 
 
 def connection(agent: str) -> dict[str, Any]:
-    """The app's saved connection with its tokens, wherever they are kept."""
     saved = read_json(token_file(agent), {}, private=True)
     if saved.get("store") == "keychain":
         saved.update(keychain_read(keychain_service(agent), saved.get("server", "")))
@@ -312,34 +298,50 @@ def sign_in_step(agent: str) -> str:
     return f"sign in with `okwow-capture login --agent {agent}`"
 
 
-def access_token(agent: str, url: str, force_refresh: bool = False) -> str:
+def signed_in(agent: str, url: str) -> dict[str, Any]:
     saved = connection(agent)
     if not saved.get("access_token"):
         raise CaptureError(f"{AGENTS[agent]} is not signed in to okWOW; {sign_in_step(agent)}")
     if saved.get("server") != url:
         raise CaptureError(f"{AGENTS[agent]}'s okWOW sign-in is for another server; {sign_in_step(agent)}")
-    if force_refresh or time.time() >= saved.get("expires_at", 0):
-        if not saved.get("refresh_token"):
-            raise CaptureError(f"{AGENTS[agent]}'s okWOW sign-in expired; {sign_in_step(agent)}")
-        try:
-            tokens = post_form(
-                saved["token_endpoint"],
-                {
-                    "grant_type": "refresh_token",
-                    "refresh_token": saved["refresh_token"],
-                    "client_id": saved["client_id"],
-                    "resource": saved["resource"],
-                },
-            )
-        except CaptureError as error:
-            raise CaptureError(f"{AGENTS[agent]}'s okWOW sign-in could not be renewed ({error}); "
-                               f"{sign_in_step(agent)}") from error
-        store_tokens(agent, saved, tokens)
+    return saved
+
+
+def renew(agent: str, saved: dict[str, Any]) -> None:
+    if not saved.get("refresh_token"):
+        raise CaptureError(f"{AGENTS[agent]}'s okWOW sign-in expired; {sign_in_step(agent)}")
+    try:
+        tokens = post_form(
+            saved["token_endpoint"],
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": saved["refresh_token"],
+                "client_id": saved["client_id"],
+                "resource": saved["resource"],
+            },
+        )
+    except CaptureError as error:
+        raise CaptureError(f"{AGENTS[agent]}'s okWOW sign-in could not be renewed ({error}); "
+                           f"{sign_in_step(agent)}") from error
+    store_tokens(agent, saved, tokens)
+
+
+def access_token(agent: str, url: str, refused: str = "") -> str:
+    def spent(saved: dict[str, Any]) -> bool:
+        return saved["access_token"] == refused or time.time() >= saved.get("expires_at", 0)
+
+    saved = signed_in(agent, url)
+    if spent(saved):
+        # TODO: extract renew_once(agent, saved) that holds token_lock, so that two of
+        # the app's processes never spend the same single-use refresh token
+        with locked(path=token_lock(agent)):
+            saved = signed_in(agent, url)
+            if spent(saved):
+                renew(agent, saved)
     return saved["access_token"]
 
 
 def forget_legacy() -> bool:
-    """Remove the sign-in every app once shared; True when there was one."""
     if not LEGACY_TOKEN_FILE.exists():
         return False
     with contextlib.suppress(OSError, ValueError):
@@ -354,9 +356,6 @@ def forget_legacy() -> bool:
 
 LEGACY_NOTICE = (f'The okWOW plugin no longer uses its old shared sign-in: remove "{LEGACY_CLIENT_NAME}" '
                  "in okWOW under Settings → Authorized apps.")
-
-
-# --- oauth -------------------------------------------------------------------
 
 
 def discover(url: str) -> dict[str, Any]:
@@ -424,7 +423,6 @@ def register_client(metadata: dict[str, Any], agent: str, redirect_uri: str) -> 
 
 
 def pkce() -> tuple[str, str]:
-    """A PKCE verifier and its S256 challenge."""
     verifier = secrets.token_urlsafe(64)
     return verifier, base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
 
@@ -448,7 +446,6 @@ def complete_login(
     agent: str, url: str, found: dict[str, Any], client_id: str, redirect_uri: str, verifier: str, code: str,
     port: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Exchange the authorization code, store the tokens and read the profile and capture settings."""
     metadata = found["metadata"]
     tokens = post_form(
         metadata["token_endpoint"],
@@ -481,7 +478,6 @@ def complete_login(
 
 
 def login(url: str, agent: str) -> dict[str, Any]:
-    """Sign the app in through the browser, for its okWOW tools and capture; returns the capture settings."""
     url = checked_server(url)
     found = discover(url)
     metadata = found["metadata"]
@@ -505,7 +501,8 @@ def login(url: str, agent: str) -> dict[str, Any]:
             parts = urllib.parse.urlsplit(self.path)
             query = dict(urllib.parse.parse_qsl(parts.query))
             if parts.path != "/callback" or query.get("state") != state:
-                # Only the redirect this sign-in asked for may finish it.
+                # TODO: extract is_own_callback(parts, query, state), so that a request
+                # without this sign-in's state can never finish it
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -519,7 +516,7 @@ def login(url: str, agent: str) -> dict[str, Any]:
                     body = describe(outcome["settings"], html=True)
                     if outcome["legacy"]:
                         body += "<br>" + html_escape(LEGACY_NOTICE)
-                except Exception as error:  # noqa: BLE001 — shown on the page, not lost in a reset
+                except Exception as error:  # noqa: BLE001
                     outcome["error"] = str(error) if isinstance(error, CaptureError) else f"{type(error).__name__}: {error}"
                     heading, body = "Sign-in did not finish", html_escape(str(error))
             self.send_response(200)
@@ -533,7 +530,8 @@ def login(url: str, agent: str) -> dict[str, Any]:
     listener = http.server.HTTPServer(("127.0.0.1", port), Callback)
     listener.timeout = 5
     print(f"Opening okWOW to sign in. If the browser does not open, visit:\n{authorize}\n", flush=True)
-    # Some browser commands wait until the page is done, which needs this listener.
+    # EXTERNAL(CPython webbrowser): open() waits for a console or generic browser's
+    # command to exit
     threading.Thread(target=webbrowser.open, args=(authorize,), daemon=True).start()
     deadline = time.time() + 300
     try:
@@ -551,7 +549,6 @@ def html_escape(text: str) -> str:
 
 
 def describe(settings: dict[str, Any], html: bool = False) -> str:
-    """What capture does now, in the user's words."""
     where = (settings.get("in") or {}).get("label") or "your default space"
     link = settings.get("settings_url") or ""
     if settings.get("action") != "send":
@@ -568,12 +565,7 @@ def describe(settings: dict[str, Any], html: bool = False) -> str:
     return f"{text} Change this at {link}" if link else text
 
 
-# --- mcp ---------------------------------------------------------------------
-
-
 class MCP:
-    """A minimal Streamable HTTP MCP client, signed in as one app."""
-
     def __init__(self, url: str, agent: str, connect: bool = True, timeout: float = 60) -> None:
         self.server = checked_server(url)
         self.agent = agent
@@ -581,20 +573,16 @@ class MCP:
         self.session: Optional[str] = None
         self.protocol = PROTOCOL_VERSION
         self.next_id = 0
-        # The relay posts from several threads; one of them renews the sign-in at a time.
-        self.lock = threading.Lock()
         if connect:
             self._send("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "okwow-capture", "version": "0.1.51"},
+                "clientInfo": {"name": "okwow-capture", "version": "0.1.52"},
             })
             self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def post(self, message: Any, retry: bool = True) -> list[dict[str, Any]]:
-        """Send one JSON-RPC message; the messages okWOW answers with, from JSON or an event stream."""
-        with self.lock:
-            token = access_token(self.agent, self.server)
+        token = access_token(self.agent, self.server)
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -607,10 +595,7 @@ class MCP:
             "POST", self.server, json.dumps(message).encode(), headers, timeout=self.timeout
         )
         if status == 401 and retry:
-            with self.lock:
-                # Another request may have renewed it already.
-                if access_token(self.agent, self.server) == token:
-                    access_token(self.agent, self.server, force_refresh=True)
+            access_token(self.agent, self.server, refused=token)
             return self.post(message, retry=False)
         if status >= 400:
             raise CaptureError(f"okWOW MCP returned {status}: {body[:300]!r}")
@@ -657,23 +642,50 @@ class MCP:
         return json.loads(result["contents"][0]["text"])
 
 
-# --- redaction ---------------------------------------------------------------
+def entropy(text: str) -> float:
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in Counter(text).values()) if text else 0.0
+
+
+@dataclass(frozen=True)
+class Allow:
+    target: str
+    regexes: tuple[re.Pattern[str], ...] = ()
+    stopwords: tuple[str, ...] = ()
+
+    def allows(self, match: re.Match[str], secret: str) -> bool:
+        if any(word in secret.lower() for word in self.stopwords):
+            return True
+        if self.target == "line":
+            text = match.string
+            end = text.find("\n", match.end())
+            tested = text[text.rfind("\n", 0, match.start()) + 1:end if end >= 0 else len(text)]
+        else:
+            tested = match.group(0) if self.target == "match" else secret
+        return any(regex.search(tested) for regex in self.regexes)
+
 
 @dataclass(frozen=True)
 class Rule:
-    """One shape of secret. The `secret` group, or the whole match when there is none, becomes the mark; the
-    rest of the match stays, so a reader still sees what the secret was for. A rule with keywords runs only on
-    text that holds one of them, lower-cased, as gitleaks does."""
-
     label: str
     pattern: re.Pattern[str]
     keywords: tuple[str, ...] = ()
+    group: int = 0
+    floor: float = 0.0
+    allow: tuple[Allow | NamedCode, ...] = ()
+
+    def span(self, match: re.Match[str]) -> tuple[int, int]:
+        if "secret" in self.pattern.groupindex:
+            return match.span("secret")
+        if self.group:
+            return match.span(self.group)
+        return next((match.span(i) for i in range(1, self.pattern.groups + 1) if match.group(i)), match.span())
 
     def cut(self, match: re.Match[str]) -> str:
         whole = match.group(0)
-        if "secret" not in self.pattern.groupindex:
-            return self.mark
-        start, end = match.span("secret")
+        start, end = self.span(match)
+        secret = match.string[start:end]
+        if (self.floor and entropy(secret) <= self.floor) or any(a.allows(match, secret) for a in self.allow):
+            return whole
         return whole[: start - match.start()] + self.mark + whole[end - match.start():]
 
     @property
@@ -681,11 +693,33 @@ class Rule:
         return f"[REDACTED {self.label}]" if self.label else "[REDACTED]"
 
 
-def rule(label: str, regex: str, *keywords: str) -> Rule:
-    return Rule(label, re.compile(regex), keywords)
+def rule(label: str, regex: str, *keywords: str, allow: tuple[NamedCode, ...] = ()) -> Rule:
+    return Rule(label, re.compile(regex), keywords, allow=allow)
 
 
-_SECRET_NAME = r"[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|passwd|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth[_-]?key|client[_-]?secret|dsn|webhook)[A-Za-z0-9_.-]*"
+_PASSWORD_NAME = r"[A-Za-z0-9_.-]*(?:passw(?:or)?d|passwd)[A-Za-z0-9_.-]*"
+_SECRET_NAME = r"[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential|auth[_-]?key|client[_-]?secret|dsn|webhook)[A-Za-z0-9_.-]*"
+_WORD = r"(?:_?[a-z]+(?:[A-Z][a-z]{2,}|_[a-z]+)*|[A-Z][a-z]+(?:[A-Z][a-z]{2,})*|[A-Z]+(?:_[A-Z]+)*)"
+_CODE_VALUE = re.compile(
+    rf"(?:{_WORD}(?:[.()\[\]<>,|?]+(?:{_WORD}|\d+))*"
+    rf"|\${_WORD}|\$\{{{_WORD}\}}|\$\([a-z].*|\{{\{{\s*[\w.]+\s*\}}\}}|\{{[\w.]+\}}|<[\w .-]+>"
+    r"|\d{1,5}[-:]\d{1,5}"
+    r")[.()\[\]<>,|?`:}]*"
+)
+
+
+# TODO: record the owner's decision on this gap and pin it in tests/fixtures, so that a
+# value of plain words under a lowercase secret name (`secret: supersecret`) is not
+# sent by accident; under a password name or an all-caps name it is always cut
+def named_code(name: str, value: str) -> bool:
+    return not name.isupper() and bool(_CODE_VALUE.fullmatch(value))
+
+
+class NamedCode:
+    def allows(self, match: re.Match[str], secret: str) -> bool:
+        return named_code(match.group("name"), secret)
+
+
 RULES: tuple[Rule, ...] = (
     rule("PRIVATE KEY", r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "private key-----"),
     rule("PRIVATE KEY", r"\bAGE-SECRET-KEY-1[0-9A-Z]{58}\b", "age-secret-key-1"),
@@ -694,7 +728,6 @@ RULES: tuple[Rule, ...] = (
     rule("API KEY", r"\bsk-(?:proj-|svcacct-|or-)?[A-Za-z0-9_-]{20,}", "sk-"),
     rule("GITHUB TOKEN", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b",
          "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
-    # Every Slack token type, xoxc- and the URL-encoded xoxd- session cookie of a signed-in browser included.
     rule("SLACK TOKEN", r"\bxox[a-z]-[A-Za-z0-9%._-]{10,}", "xox"),
     rule("GITLAB TOKEN", r"\bglpat-[A-Za-z0-9_-]{20,}", "glpat-"),
     rule("GOOGLE KEY", r"\bAIza[0-9A-Za-z_-]{35}\b|\bya29\.[0-9A-Za-z_-]{20,}|\bGOCSPX-[A-Za-z0-9_-]{20,}",
@@ -710,49 +743,49 @@ RULES: tuple[Rule, ...] = (
     rule("SHOPIFY TOKEN", r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b", "shp"),
     rule("DATABRICKS TOKEN", r"\bdapi[a-f0-9]{32}\b", "dapi"),
     rule("JWT", r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "eyj"),
-    # The rules below keep what names the secret and cut only its value.
     rule("", r"(?i)\b(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{16,})", "bearer", "basic", "token"),
     rule("", r"[a-z][a-z0-9+.-]*://(?P<secret>[^\s:/@]+:[^\s@/]+)@", "://"),
-    # Connection strings (Azure, ADO.NET, ODBC).
     rule("", r"(?i)\b(?:AccountKey|SharedAccessKey|SharedAccessSignature|Pwd|Password)=(?P<secret>[^;\s\"']+)",
          "accountkey", "sharedaccess", "pwd=", "password="),
-    # A cookies.txt line: domain, flag, path, secure, expiry, name, then the value.
+    # EXTERNAL(cookies.txt): a line is domain, flag, path, secure, expiry, name, then
+    # the value, tab-separated
     rule("", r"[\w.-]+\t(?:TRUE|FALSE)\t[^\t\n]*\t(?:TRUE|FALSE)\t-?\d+\t[^\t\n]*\t(?P<secret>[^\t\r\n]+)",
          "\ttrue\t", "\tfalse\t"),
     rule("", r"(?im)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*"
              r"(?P<secret>[^\r\n\"']{6,})", "authorization", "cookie", "x-api-key", "x-auth-token"),
-    # Command-line flags: --api-key VALUE, --password=VALUE.
     rule("", r"(?i)--(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key|access-?key|auth)[=\s]+['\"]?"
              r"(?P<secret>[^\s'\"]{4,})", "--"),
-    rule("", rf"(?im)\b{_SECRET_NAME}(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})",
-         "secret", "token", "pass", "key", "credential", "dsn", "webhook"),
+    rule("", rf"(?im)\b{_PASSWORD_NAME}(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})", "pass"),
+    rule("", rf"(?im)\b(?P<name>{_SECRET_NAME})(?:\s*[=:]\s*|\"\s*:\s*\")['\"]?(?P<secret>[^\s'\",;]{{6,}})",
+         "secret", "token", "key", "credential", "dsn", "webhook", allow=(NamedCode(),)),
 )
 
-# Structured output is scrubbed by key, as Sentry's EventScrubber does: the value under a key that names a secret,
-# and the value of an object shaped like a browser cookie (Playwright's storageState, a DevTools or extension
-# export), whatever the cookie is called.
-SECRET_KEY = re.compile(rf"(?i){_SECRET_NAME}|cookie|session|authorization")
+ALWAYS_SECRET_KEY = re.compile(rf"(?i){_PASSWORD_NAME}|cookie|session|authorization")
+SECRET_KEY = re.compile(rf"(?i){_SECRET_NAME}")
 COOKIE_KEYS = {"domain", "httpOnly", "hostOnly", "sameSite"}
-# What the Read tool puts before each line of a file: its number and a tab (an arrow in older versions).
+# EXTERNAL(Claude Code): the Read tool puts a line's number and a tab before each line
+# of a file (an arrow in older versions)
 LINE_NUMBER = re.compile(r"^ *\d+(?:\t|→)", re.M)
 
 
 def secret_values(value: Any) -> Iterator[str]:
-    """The string values a JSON document keeps under a secret's key, at any depth."""
     if isinstance(value, list):
         for item in value:
             yield from secret_values(item)
     elif isinstance(value, dict):
         cookie = not COOKIE_KEYS.isdisjoint(value)
         for key, item in value.items():
-            if isinstance(item, str) and len(item) >= 6 and (SECRET_KEY.fullmatch(key) or (cookie and key == "value")):
+            if isinstance(item, str) and len(item) >= 6 and (
+                ALWAYS_SECRET_KEY.fullmatch(key)
+                or (cookie and key == "value")
+                or (SECRET_KEY.fullmatch(key) and not named_code(key, item))
+            ):
                 yield item
             else:
                 yield from secret_values(item)
 
 
 def redact_json(text: str) -> str:
-    """Cut the secrets of a JSON document wherever they occur in the text, which is left as written."""
     body = LINE_NUMBER.sub("", text).strip()
     if body[:1] not in ("{", "["):
         return text
@@ -766,7 +799,6 @@ def redact_json(text: str) -> str:
     return text
 
 
-# A tool call that reads one of these files has its output left out entirely.
 SENSITIVE_PATH = re.compile(
     r"(?:^|[\s/'\"=~])(?:\.env(?:\.[\w.-]+)?|\.envrc|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|\.?credentials(?:\.json)?"
     r"|id_[rd]sa|id_ecdsa|id_ed25519|[\w.-]+\.pem|[\w.-]+\.p12|[\w.-]+\.pfx|[\w.-]+\.key|[\w.-]+\.keychain(?:-db)?"
@@ -774,7 +806,6 @@ SENSITIVE_PATH = re.compile(
     r"|capture-token(?:-\w+)?\.json|cookies\.(?:txt|json|sqlite)|storage[-_]?state[\w.-]*\.json"
     r"|\.ssh/[\w.-]+|\.aws/[\w.-]+|\.kube/config|\.docker/config\.json|gh/hosts\.yml)(?:$|[\s'\"])"
 )
-# A command that prints credentials has its output left out entirely.
 SENSITIVE_COMMAND = re.compile(
     r"(?:^|[\s;&|(`\"'])(?:printenv|env|export\s+-p|set|declare\s+-[px]"
     r"|gh\s+auth\s+(?:token|status\s+--show-token)"
@@ -786,10 +817,35 @@ SENSITIVE_COMMAND = re.compile(
 )
 
 
+GITLEAKS_RULES = Path(__file__).with_name("gitleaks-rules.json")
+
+
+def allowlist(entry: Mapping[str, Any]) -> Allow:
+    return Allow(entry["target"], tuple(re.compile(r, re.ASCII) for r in entry["regexes"]), tuple(entry["stopwords"]))
+
+
+# TODO: add a check_redaction case that an unreadable gitleaks-rules.json sends nothing,
+# so that no caller ever catches this CaptureError around redact() and uploads the
+# session unredacted
+@functools.cache
+def rules() -> tuple[Rule, ...]:
+    try:
+        data = json.loads(GITLEAKS_RULES.read_text())
+        common = (allowlist(data["allow"]),) if data.get("allow") else ()
+        imported = tuple(
+            Rule(entry["id"], re.compile(entry["regex"], re.ASCII), tuple(entry["keywords"]), entry.get("group", 0),
+                 entry.get("entropy", 0.0), tuple(map(allowlist, entry.get("allow", []))) + common)
+            for entry in data["rules"]
+        )
+    except (OSError, ValueError, KeyError, re.error) as error:
+        raise CaptureError(f"{GITLEAKS_RULES.name} could not be read ({error}); reinstall the plugin") from error
+    return RULES + imported
+
+
 def redact(text: str) -> str:
     text = redact_json(text)
     lower = text.lower()
-    for found in RULES:
+    for found in rules():
         if not found.keywords or any(k in lower for k in found.keywords):
             text = found.pattern.sub(found.cut, text)
     return text
@@ -799,11 +855,6 @@ def touches_secrets(text: str) -> bool:
     return bool(SENSITIVE_PATH.search(text) or SENSITIVE_COMMAND.search(text))
 
 
-# --- sessions ----------------------------------------------------------------
-
-# okWOW turns an app's own session file into its neutral chat format, so the
-# file is sent as the app wrote it, minus what okWOW never reads and with
-# secrets taken out.
 KEEP_CLAUDE_LINES = {"user", "assistant", "custom-title"}
 KEEP_CLAUDE_FIELDS = {
     "type", "uuid", "parentUuid", "isSidechain", "isMeta", "isCompactSummary", "sessionId", "cwd", "timestamp", "message", "customTitle",
@@ -814,7 +865,6 @@ _TAG_BLOCK = re.compile(r"<(system-reminder|task-notification)>.*?</\1>", re.S)
 
 
 def session_file(app: "App", path: Path) -> Path:
-    """The app's own session file, never anything else on the machine."""
     if not app.owns_file(path):
         raise CaptureError(f"{path} is not one of the app's session files")
     real = Path(os.path.realpath(path))
@@ -831,7 +881,6 @@ def clip(text: str, limit: int = STRING_CHARS) -> str:
 
 
 def scrub(value: Any) -> Any:
-    """Every string redacted and bounded, at any depth."""
     if isinstance(value, str):
         return clip(redact(value))
     if isinstance(value, list):
@@ -842,8 +891,6 @@ def scrub(value: Any) -> Any:
 
 
 class Session:
-    """An app's session file, trimmed and redacted for upload."""
-
     def __init__(self, app: "App", path: Path) -> None:
         self.agent = app.agent
         self.id = ""
@@ -922,13 +969,13 @@ class Session:
             if payload.get("call_id") in self._secret_calls:
                 payload["output"] = SECRETS_OMITTED
         elif item == "reasoning":
-            # Encrypted for the model that wrote it; nothing okWOW can read.
+            # EXTERNAL(Codex): a reasoning item holds encrypted_content only its model
+            # can read, next to a plain summary list
             return None
         return entry
 
 
 def tool_input_text(value: Any) -> str:
-    """A tool call's arguments as the plain strings it ran with."""
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
@@ -936,9 +983,6 @@ def tool_input_text(value: Any) -> str:
     if isinstance(value, list):
         return "\n".join(tool_input_text(v) for v in value)
     return ""
-
-
-# --- git context -------------------------------------------------------------
 
 
 def git(cwd: str, *args: str) -> str:
@@ -951,7 +995,6 @@ def git(cwd: str, *args: str) -> str:
 
 
 def normalize_remote(url: str) -> str:
-    """host/owner/name, with any credentials in the URL left out."""
     scp = re.match(r"^(?:[\w.-]+@)?([\w.-]+):(?!//)(.+)$", url)
     if scp:
         host, path = scp.groups()
@@ -960,13 +1003,10 @@ def normalize_remote(url: str) -> str:
         host, path = parts.hostname or "", parts.path
     path = path.strip("/")
     path = path[:-4] if path.endswith(".git") else path
-    # okWOW compares remotes lowercased; folder paths keep their case.
     return f"{host}/{path}".lower() if host and path else ""
 
 
 def session_start(folder: str) -> dict[str, str]:
-    """Where a session started, as okWOW's rules match it: the real folder, and
-    inside git its origin remote and the repository's (or worktree's) top folder."""
     if not folder or not os.path.isabs(folder):
         raise CaptureError("the session has no start folder")
     real = os.path.realpath(folder)
@@ -979,7 +1019,8 @@ def session_start(folder: str) -> dict[str, str]:
         remote = normalize_remote(git(real, "remote", "get-url", "origin"))
         if remote:
             start["repository"] = remote
-    # Cut short, okWOW's rules could match the wrong place; send nothing instead.
+    # TODO: type folder and repository as bounded values that refuse to truncate, so
+    # that a cut path can never match a capture rule for another place
     if len(real) > FOLDER_MAX or len(start.get("repository", "")) > REPOSITORY_MAX:
         raise CaptureError(f"the start folder or its remote is too long for okWOW: {real[:200]}")
     return start
@@ -992,14 +1033,7 @@ def session_label(app: "App", start: dict[str, str]) -> str:
     return (f"{name} · {branch}" if branch else name)[:80] or app.agent
 
 
-# --- apps --------------------------------------------------------------------
-# Each app the plugin runs in answers three questions: is this session mine,
-# where did it start, and how is its session file read. Another app is one
-# more App in APPS.
-
-
 def first_entry(path: Path, found: Callable[[dict[str, Any]], str], lines: Optional[int] = None) -> str:
-    """The first value `found` takes from a session file's entries."""
     with path.open(encoding="utf-8", errors="replace") as f:
         for number, raw in enumerate(f):
             if lines is not None and number >= lines:
@@ -1014,19 +1048,15 @@ def first_entry(path: Path, found: Callable[[dict[str, Any]], str], lines: Optio
 @dataclass(frozen=True)
 class App:
     name: str
-    # okWOW's name for the app.
     agent: str
-    # Variables only this app sets in its hooks' environment; a trailing _ is a prefix.
+    # TODO: split env_markers into exact names and prefixes, so that a trailing _ is not
+    # a hidden prefix convention
     env_markers: tuple[str, ...]
     session_dirs: Callable[[], list[Path]]
-    # The start folder, from a hook's event and environment and the session file.
     hook_start: Callable[["App", dict[str, Any], Mapping[str, str], Path], str]
-    # The start folder from the session file alone, when no hook recorded it.
     file_start: Callable[[Path], str]
     parse: Callable[[Session, dict[str, Any]], Optional[dict[str, Any]]]
-    # Variables naming the running session in the shell the app gives its agent.
     session_env: tuple[str, ...] = ()
-    # Variables naming the start folder there, when no hook recorded the start.
     folder_env: tuple[str, ...] = ()
 
     def owns_file(self, path: Path) -> bool:
@@ -1043,7 +1073,8 @@ def _claude_dirs() -> list[Path]:
 
 
 def _claude_hook_start(app: App, event: dict[str, Any], env: Mapping[str, str], path: Path) -> str:
-    # CLAUDE_PROJECT_DIR stays the start folder while the session's cwd moves.
+    # EXTERNAL(Claude Code): CLAUDE_PROJECT_DIR stays the start folder while the
+    # session's cwd moves
     return env.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or ""
 
 
@@ -1057,7 +1088,7 @@ def _codex_dirs() -> list[Path]:
 
 
 def _codex_file_start(path: Path) -> str:
-    # The first line, written when the session starts, records its folder.
+    # EXTERNAL(Codex): a session file's first line, session_meta, records its folder
     return first_entry(path, lambda e: e["payload"].get("cwd") if e.get("type") == "session_meta" else "", lines=1)
 
 
@@ -1078,8 +1109,6 @@ APPS = {
 
 
 def detect(path: Optional[Path], env: Mapping[str, str]) -> Optional[App]:
-    """The app whose session folders hold this file; its environment breaks a tie.
-    With no file, the one app whose environment this is."""
     if path is None:
         owners = [app for app in APPS.values() if app.owns_env(env)]
         return owners[0] if len(owners) == 1 else None
@@ -1087,9 +1116,6 @@ def detect(path: Optional[Path], env: Mapping[str, str]) -> Optional[App]:
     if len(owners) > 1:
         owners = [app for app in owners if app.owns_env(env)] or owners
     return owners[0] if owners else None
-
-
-# --- upload ------------------------------------------------------------------
 
 
 def state() -> dict[str, Any]:
@@ -1101,8 +1127,6 @@ def session_key(app: App, session_id: str) -> str:
 
 
 def mark(key: str, app: App, path: Path, **fields: Any) -> None:
-    """Record that a session was sent or deliberately skipped, so it is
-    looked at again only once it changes."""
     with locked():
         current = state()
         record = current["sessions"].setdefault(key, {})
@@ -1110,7 +1134,6 @@ def mark(key: str, app: App, path: Path, **fields: Any) -> None:
         write_json(STATE_FILE, current)
 
 
-# Why okWOW skipped a session, by get_session_capture's reason.
 SKIP_REASONS = {
     "paused": "session capture is paused in okWOW",
     "rule": "okWOW's rule for sessions started in {} is Don't send",
@@ -1119,12 +1142,11 @@ SKIP_REASONS = {
 }
 
 
+# TODO: split into ask_capture_settings() then read_session(), so that a session the
+# capture rules skip is never read past its start
 def upload(
     app: App, path: Path, start: Optional[dict[str, str]] = None, key: str = "", dry_run: bool = False
 ) -> Optional[dict[str, Any]]:
-    """Send a session as an okWOW chat; okWOW adds only turns it has not seen.
-    okWOW is asked first, with where the session started, so a session okWOW
-    should not have is never read past its start or sent."""
     if dry_run:
         session = Session(app, path)
         with contextlib.suppress(CaptureError, OSError):
@@ -1155,9 +1177,7 @@ def upload(
     payload = session.payload()
     if len(payload) > MAX_UPLOAD_BYTES:
         raise CaptureError(f"{path} is {len(payload)} bytes after trimming; okWOW takes at most {MAX_UPLOAD_BYTES}")
-    # No `in`: okWOW saves to the space its capture settings choose.
     arguments: dict[str, Any] = {"kind": "chat", "session": info}
-    # okWOW takes a title as a plain name: no path separators or control characters.
     title = " ".join(re.sub(r"[\\/\x00-\x1f\x7f]", " ", session.title).split())[:200]
     if title:
         arguments["title"] = title
@@ -1174,19 +1194,15 @@ def upload(
 
 
 def remember(app: App, session_id: str, path: str, event: dict[str, Any]) -> None:
-    """Note a session, and where it started the first time a hook sees it: the
-    watcher that uploads it later runs detached, outside the app's hooks."""
     key = session_key(app, session_id)
     start = (state()["sessions"].get(key) or {}).get("start")
     if not start:
         try:
             start = session_start(app.hook_start(app, event, os.environ, Path(path)))
         except (CaptureError, OSError) as error:
-            # The upload reads it from the session file instead.
             log(f"start {key}: {error}")
     with locked():
         current = state()
-        # Every session is remembered now, so forget those long settled.
         cutoff = time.time() - FORGET_DAYS * 86400
         current["sessions"] = {
             k: r for k, r in current["sessions"].items() if max(r.get("seen_at", 0), r.get("handled_at", 0)) > cutoff
@@ -1203,16 +1219,17 @@ def handled(record: dict[str, Any], modified: float) -> bool:
     return modified <= record.get("handled_at", record.get("uploaded_at", 0))
 
 
+# TODO: split into sweep_all() that yields and sweep_one() that waits, so that an ended
+# session is not dropped when the running sweep does not include it
 def sweep(idle_minutes: Optional[float] = None, only: Optional[str] = None) -> None:
-    """Upload every remembered session that went idle with unsent turns."""
-    # One sweep at a time. A full sweep that finds one running leaves the work to
-    # it; a sweep for one ended session waits its turn, since the running one may
-    # not include it.
     with locked(blocking=False, path=SWEEP_LOCK_FILE, wait=SWEEP_WAIT_SECONDS if only else 0) as acquired:
         if acquired:
             _sweep(idle_minutes, only)
 
 
+# TODO: extract a never_raises(label) context manager for the bare BLE001 handlers in
+# _sweep, watch, memory_block, command_mcp and login's callback, so that catching every
+# error there reads as the rule: log it, never fail the user's session or the next upload
 def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
     for key, record in list(state()["sessions"].items()):
@@ -1228,7 +1245,7 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
             continue
         try:
             upload(app, path, record.get("start"), key)
-        except Exception as error:  # noqa: BLE001 — one bad session must not stop the rest
+        except Exception as error:  # noqa: BLE001
             log(f"error {key}: {error}")
 
 
@@ -1237,14 +1254,11 @@ def watch_lock(key: str) -> Path:
 
 
 def watching(key: str) -> bool:
-    """Whether a watcher already holds this session."""
     with locked(blocking=False, path=watch_lock(key)) as acquired:
         return not acquired
 
 
 def watch(key: str) -> None:
-    """One per active session: uploads it once it has sat idle, with no other
-    hook needed to notice, and exits when it is sent or the session is gone."""
     with locked(blocking=False, path=watch_lock(key)) as acquired:
         if not acquired:
             return
@@ -1268,7 +1282,7 @@ def watch(key: str) -> None:
             if wait <= 0:
                 try:
                     upload(app, path, record.get("start"), key)
-                except Exception as error:  # noqa: BLE001 — logged, never raised into a hook
+                except Exception as error:  # noqa: BLE001
                     log(f"error {key}: {error}")
                 return
             time.sleep(min(wait, 600) + 1)
@@ -1276,7 +1290,8 @@ def watch(key: str) -> None:
 
 def spawn(*args: str) -> None:
     with os.fdopen(log_handle(), "a") as out:
-        # -I: PYTHON* variables in the agent's environment cannot load code here.
+        # EXTERNAL(CPython): -I ignores PYTHON* variables, so the agent's environment
+        # cannot load code into the child
         subprocess.Popen(
             [sys.executable, "-I", os.path.abspath(__file__), *args],
             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
@@ -1284,7 +1299,6 @@ def spawn(*args: str) -> None:
 
 
 def ask_once(agent: str) -> bool:
-    """True the first time only for the app, across every session that races for it."""
     private_dir(CONFIG_DIR)
     try:
         os.close(os.open(asked_file(agent), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
@@ -1293,14 +1307,16 @@ def ask_once(agent: str) -> bool:
     return True
 
 
-# --- memory ------------------------------------------------------------------
-
 MEMORY_INDEX_URI = "okwow://memory/index/all"
-# Under every supported app's limit on what a session-start hook may add.
+# EXTERNAL(Claude Code, Codex): a hook's added context is capped at 10,000 characters
+# in Claude Code and at 2,500 tokens by default in Codex; past the cap the model gets
+# a preview and a file path
 MEMORY_BLOCK_CHARS = 9_000
-# Without a saved index, a session start waits this long per request for one.
+# TODO: derive this from the 10 s hook timeout in hooks/hooks.json and the three requests
+# refresh_index makes, so that raising it cannot get the session-start hook killed
 FIRST_INDEX_TIMEOUT = 2.5
-# Worded as in setup's okWOW instruction block, which holds the full rules.
+# TODO: read MODES from skills/setup/references/agent-instructions.md, so that the two
+# wordings of the mode rules cannot drift apart
 MODES = {
     "private": "Private: saves are the user's alone, and saves in the organization are refused. "
                "A task is the space's in either mode.",
@@ -1324,7 +1340,6 @@ def index_file(agent: str) -> Path:
 
 
 def refresh_index(agent: str, timeout: float = 60) -> dict[str, Any]:
-    """Save the memory groups the app's own connection reads, in its own mode."""
     index = MCP(server(), agent, timeout=timeout).read(MEMORY_INDEX_URI)
     saved = {"server": server(), "fetched_at": time.time(), "mode": index.get("mode"),
              "index": index.get("index") or ""}
@@ -1333,14 +1348,13 @@ def refresh_index(agent: str, timeout: float = 60) -> dict[str, Any]:
 
 
 def memory_block(agent: str) -> str:
-    """What the app's session start adds; it never waits on okWOW once an index is saved."""
     saved = read_json(index_file(agent), {}, private=True)
     if saved.get("server") == server():
         spawn("memory", "refresh", "--agent", agent)
     else:
         try:
             saved = refresh_index(agent, FIRST_INDEX_TIMEOUT)
-        except Exception as error:  # noqa: BLE001 — the session starts either way
+        except Exception as error:  # noqa: BLE001
             log(f"memory index ({agent}): {error}")
             return f"{ROUTING}\n\n{UNREACHABLE}"
     lines = [ROUTING, "", MODES.get(saved.get("mode") or "", ""), "", GROUPS]
@@ -1352,7 +1366,6 @@ def memory_block(agent: str) -> str:
 
 
 def rewrite(path: Path, text: str) -> None:
-    """Replace an app's settings file in one step, keeping its permissions."""
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
     tmp = path.with_suffix(path.suffix + ".okwow-tmp")
     with contextlib.suppress(FileNotFoundError):
@@ -1386,7 +1399,6 @@ def _codex_config() -> Path:
 
 
 def _toml_key(lines: list[str], table: str, key: str) -> tuple[Optional[int], Optional[int]]:
-    """The line of `[table]` and of `key` inside it, each None when absent."""
     start = next((i for i, line in enumerate(lines) if re.match(rf"\s*\[\s*{table}\s*\]\s*(#.*)?$", line)), None)
     if start is None:
         return None, None
@@ -1421,8 +1433,6 @@ def _codex_set(path: Path, value: Optional[bool]) -> None:
     rewrite(path, "".join(lines))
 
 
-# Each app's own memory, which okWOW memory turns off while it is on: where its
-# switch lives, how to read it and how to set it (None removes the setting).
 MEMORY_SWITCHES: dict[str, tuple[Callable[[], Path], Callable[[Path], Optional[bool]],
                                  Callable[[Path, Optional[bool]], None]]] = {
     "claude": (_claude_settings, _claude_get, _claude_set),
@@ -1430,11 +1440,9 @@ MEMORY_SWITCHES: dict[str, tuple[Callable[[], Path], Callable[[Path], Optional[b
 }
 
 
-# --- commands ----------------------------------------------------------------
-
-
+# TODO: add a check_capture case that a hook whose work raises still exits 0 and prints
+# nothing, so that a bug in capture can never fail or hold up the user's session
 def hook() -> None:
-    """Called by the app's hooks; returns at once and never fails the session."""
     try:
         event = json.load(sys.stdin)
     except ValueError:
@@ -1446,7 +1454,6 @@ def hook() -> None:
     if app is None:
         return
     if not token_file(app.name).exists():
-        # The app's first session: open okWOW's sign-in for it once.
         if name == "SessionStart" and ask_once(app.name):
             spawn("login", "--quiet", "--agent", app.name)
         return
@@ -1461,22 +1468,17 @@ def hook() -> None:
         if memory_settings(app.name).get("on"):
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                      "additionalContext": memory_block(app.name)}}))
-        # Sessions left idle across a restart, when no watcher survived.
         spawn("sweep")
 
-
-# --- headless sign-in --------------------------------------------------------
 
 PENDING_MINUTES = 10
 
 
 def pending_file(agent: str) -> Path:
-    """A headless sign-in between its start and its finish."""
     return CONFIG_DIR / f"capture-pending-{agent}.json"
 
 
 def headless_redirect(url: str, override: Optional[str]) -> str:
-    """Where okWOW's page shows the code: the MCP host's `api` label swapped for `app`."""
     if override:
         if urllib.parse.urlsplit(override).scheme != "https":
             raise CaptureError("--redirect-uri must be an https:// URL")
@@ -1505,7 +1507,6 @@ def headless_start(url: str, agent: str, override: Optional[str], pinned: bool =
 
 
 def headless_finish(agent: str, pasted: str) -> dict[str, Any]:
-    """Finish a headless sign-in with the `code#state` okWOW's page showed (or the bare code)."""
     path = pending_file(agent)
     try:
         pending = read_json(path, {}, private=True)
@@ -1564,15 +1565,13 @@ def command_login(args: argparse.Namespace) -> None:
 
 
 def relay_error(message: dict[str, Any], text: str) -> Optional[dict[str, Any]]:
-    """A JSON-RPC error for a request; a notification or response gets none."""
     if not isinstance(message, dict) or "id" not in message or "method" not in message:
         return None
     return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32001, "message": f"okWOW: {text}"}}
 
 
+# EXTERNAL(MCP): a stdio server's stdout carries only JSON-RPC messages
 def command_mcp(args: argparse.Namespace) -> None:
-    """The app's okWOW tools: a stdio MCP server that relays each message to okWOW
-    over Streamable HTTP, signed in as the app. Writes only JSON-RPC to stdout."""
     agent = args.agent
     out = sys.stdout.buffer
     sys.stdout = sys.stderr
@@ -1604,7 +1603,7 @@ def command_mcp(args: argparse.Namespace) -> None:
             if initialize:
                 mcp.protocol = (message.get("params") or {}).get("protocolVersion") or PROTOCOL_VERSION
             replies = mcp.post(message)
-        except Exception as error:  # noqa: BLE001 — the app gets an error, never a dead server
+        except Exception as error:  # noqa: BLE001
             log(f"mcp {agent}: {error}")
             reply = relay_error(message, str(error))
             if reply:
@@ -1612,7 +1611,8 @@ def command_mcp(args: argparse.Namespace) -> None:
             return
         for reply in replies:
             if initialize and reply.get("id") == message["id"]:
-                # Later requests carry the version okWOW agreed to.
+                # EXTERNAL(MCP): after initialize, requests carry the protocol version
+                # the server agreed to
                 mcp.protocol = (reply.get("result") or {}).get("protocolVersion") or mcp.protocol
             write(reply)
 
@@ -1625,8 +1625,9 @@ def command_mcp(args: argparse.Namespace) -> None:
         except ValueError:
             write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
+        # TODO: extract runs_in_order(message), so that initialize, notifications and
+        # responses are never moved onto a thread and reordered
         if isinstance(message, dict) and "id" in message and message.get("method") not in (None, "initialize"):
-            # Requests run side by side; initialize, notifications and responses in order.
             thread = threading.Thread(target=relay, args=(message,))
             thread.start()
             threads.append(thread)
@@ -1669,8 +1670,6 @@ def command_status(_: argparse.Namespace) -> None:
 
 
 def current_start(env: Mapping[str, str]) -> dict[str, str]:
-    """Where the session running this command started: the start its hooks
-    remembered, else the app's start folder, else the current folder."""
     folder = ""
     for app in APPS.values():
         if not app.owns_env(env):
@@ -1684,7 +1683,6 @@ def current_start(env: Mapping[str, str]) -> dict[str, str]:
 
 
 def command_start(args: argparse.Namespace) -> None:
-    """Print a start for okWOW's session capture rule tools; sends nothing."""
     if args.folder:
         folder = os.path.realpath(os.path.expanduser(args.folder))
         if not os.path.isdir(folder):
@@ -1713,7 +1711,6 @@ def command_upload(args: argparse.Namespace) -> None:
 
 
 def command_memory(args: argparse.Namespace) -> None:
-    """Make okWOW one app's memory on this machine, or put the app's own back."""
     agent, name = args.agent, AGENTS[args.agent]
     where, get, put = MEMORY_SWITCHES[agent]
     cfg = config()
@@ -1734,7 +1731,8 @@ def command_memory(args: argparse.Namespace) -> None:
     if args.action == "on":
         access_token(agent, server())
         if where().parent.is_dir():
-            # Turning it on twice keeps the setting from before the first time.
+            # TODO: add a check_capture case for `memory on` twice then `off`, so that a
+            # second on never saves our own False as the setting to restore
             previous = settings["restore"] if settings.get("on") else get(where())
             put(where(), False)
             print(f"Turned off {name}'s own memory in {where()}.")

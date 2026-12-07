@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""End-to-end check of session capture against a fake okWOW server.
-
-Installs the plugin into a throwaway HOME, then fires its hooks.json commands
-the way each supported app does: each app signs in once on its own, as itself,
-the plugin's MCP server (a local relay each app starts) and the app's sessions
-use that app's sign-in and no other app's, each session is routed by where it started (the start folder, its git remote and its
-repository root), and nothing is read past the start or sent when okWOW says
-skip, or when a file, server or endpoint is not one capture trusts. Nothing
-leaves the machine. Writes a JSON report of every case.
-
-Run: python3 tests/check_capture.py [--report path.json]
-"""
 
 from __future__ import annotations
 
@@ -40,7 +28,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "okwow"
 FIXTURES = ROOT / "tests" / "fixtures"
-# Fixture tokens carry an invisible separator so secret scanners skip them; it is removed before use.
+# EXTERNAL(gitleaks): no rule matches a token split by U+2063, so a commit can carry one
 SEPARATOR = "\u2063"
 
 
@@ -51,7 +39,6 @@ START_FIELDS = {"folder", "repository", "repository_root", "project"}
 
 
 def start_error(start: Any) -> str:
-    """okWOW's SessionStart rules; an empty string when start is valid."""
     if start is None:
         return ""
     if not isinstance(start, dict) or set(start) - START_FIELDS:
@@ -67,39 +54,30 @@ def start_error(start: Any) -> str:
 
 
 class Fake:
-    """okWOW's MCP, OAuth and upload endpoints, with settings the cases change."""
-
     def __init__(self) -> None:
-        # okWOW's rules: what a session that started at `start` does.
         self.decide: Callable[[Any], str] = lambda start: "send"
         self.reason = "rule"
         self.space: dict[str, Any] | None = SPACE
         self.settings_url = "https://app.example/settings/authorized-apps"
-        # Called while get_session_capture is answered, before its reply is sent.
         self.on_settings: Callable[[], None] = lambda: None
         self.has_settings_tool = True
-        # okWOW's memory index; None answers as an okWOW that is down. Each app's
-        # connection has its own mode, by client id.
         self.modes: dict[str, str] = {}
         self.index: dict[str, Any] | None = {
             "groups": 1, "truncated": False,
             "index": f'- Workspace memories in "My Workspace" (in: {SPACE["id"]}, ID: group:3): Deploys'}
         self.upload_url: Callable[[str], str] = lambda base: f"{base}/upload/1"
         self.calls: list[dict[str, Any]] = []
-        # Every MCP request: its method, bearer token and Mcp-Session-Id.
         self.requests: list[dict[str, Any]] = []
-        # Registered clients, by id, with the name each registered under.
         self.clients: dict[str, str] = {}
-        # Live access tokens, by the client they were issued to.
         self.tokens: dict[str, str] = {}
-        # Every token grant: its type and the name of the client it was for.
+        self.refresh: dict[str, str] = {}
+        self.renewing = threading.Lock()
+        self.renewal_seconds = 0.0
         self.grants: list[tuple[str, str]] = []
         self.issued = 0
-        # Authorization codes by value: the client, redirect and PKCE challenge they were issued for, and whether spent.
         self.codes: dict[str, dict[str, Any]] = {}
         self.redirects: dict[str, list[str]] = {}
         self.refresh_ok = True
-        # Answer MCP requests as an event stream instead of JSON.
         self.sse = False
         self.puts: list[bytes] = []
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -116,7 +94,6 @@ class Fake:
         return len(self.clients)
 
     def client(self, token: str) -> str:
-        """The name of the client a token was issued to."""
         return self.clients.get(self.tokens.get(token, ""), "")
 
     def revoke(self, name: str) -> None:
@@ -168,7 +145,6 @@ class Fake:
                         "registration_endpoint": f"{fake.base}/register",
                     })
                 if path.path == "/authorize":
-                    # Consent granted at once: redirect back with a code.
                     q = dict(urllib.parse.parse_qsl(path.query))
                     code = f"code-{len(fake.codes) + 1}"
                     fake.codes[code] = {"client_id": q["client_id"], "redirect_uri": q["redirect_uri"],
@@ -189,8 +165,10 @@ class Fake:
                 if path == "/token":
                     fields = dict(urllib.parse.parse_qsl(raw.decode()))
                     client_id = fields.get("client_id", "")
-                    fake.grants.append((fields.get("grant_type", ""), fake.clients.get(client_id, "")))
-                    if fields.get("grant_type") == "authorization_code":
+                    grant = fields.get("grant_type", "")
+                    renewal = grant == "refresh_token"
+                    fake.grants.append((grant, fake.clients.get(client_id, "")))
+                    if grant == "authorization_code":
                         issued = fake.codes.get(fields.get("code", ""))
                         verifier = fields.get("code_verifier", "").encode()
                         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).rstrip(b"=").decode()
@@ -199,13 +177,17 @@ class Fake:
                                 or issued["challenge"] != challenge):
                             return self.reply(400, {"error": "invalid_grant", "error_description": "bad code"})
                         issued["used"] = True
-                    if fields.get("grant_type") == "refresh_token" and not fake.refresh_ok:
-                        return self.reply(400, {"error": "invalid_grant"})
-                    fake.issued += 1
-                    token = f"access-{client_id}-{fake.issued}"
-                    fake.tokens[token] = client_id
-                    return self.reply(200, {"access_token": token, "refresh_token": f"refresh-{client_id}",
-                                            "expires_in": 3600})
+                    with fake.renewing:
+                        spent = fields.get("refresh_token") != fake.refresh.get(client_id)
+                        if renewal and (spent or not fake.refresh_ok):
+                            return self.reply(400, {"error": "invalid_grant"})
+                        fake.issued += 1
+                        token = f"access-{client_id}-{fake.issued}"
+                        fake.tokens[token] = client_id
+                        refresh = fake.refresh[client_id] = f"refresh-{client_id}-{fake.issued}"
+                    if renewal:
+                        time.sleep(fake.renewal_seconds)
+                    return self.reply(200, {"access_token": token, "refresh_token": refresh, "expires_in": 3600})
                 if path != "/mcp":
                     return self.reply(404, {})
                 token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
@@ -258,7 +240,6 @@ class Fake:
                                "reason": None if action == "send" else fake.reason,
                                "settings_url": fake.settings_url})
                 if name in ("prepare_upload", "create_content") and "in" in arguments:
-                    # Capture leaves the space to okWOW's settings; a stale local choice must not win.
                     return refuse("capture sent its own space")
                 if name in ("prepare_upload", "create_content") and fake.decide(start) != "send":
                     return refuse("Not saved: your session capture settings skip sessions started here.")
@@ -279,8 +260,6 @@ class Fake:
 
 
 class Relay:
-    """The plugin's MCP server as an app runs it, spoken to over stdio."""
-
     def __init__(self, command: list[str], cwd: Path, env: dict[str, str]) -> None:
         self.process = subprocess.Popen(command, cwd=cwd, env=env, text=True, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -299,8 +278,10 @@ class Relay:
         self.process.stdin.flush()
 
     def request(self, message_id: int, method: str, params: dict[str, Any] | None = None) -> Any:
-        """Send a request and return the next line the server writes, parsed."""
         self.send({"jsonrpc": "2.0", "id": message_id, "method": method, **({"params": params} if params else {})})
+        return self.reply()
+
+    def reply(self) -> Any:
         try:
             line = self.lines.get(timeout=30)
         except queue.Empty:
@@ -311,7 +292,6 @@ class Relay:
             return {"not json": line}
 
     def close(self) -> list[str]:
-        """End the input as the app does when it quits; everything the server wrote."""
         self.process.stdin.close()
         try:
             self.process.wait(timeout=30)
@@ -325,7 +305,6 @@ INITIALIZE = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo":
 
 
 def round_trip(relay: Relay) -> dict[str, Any]:
-    """What an app sends first: initialize, the initialized notification, tools/list, then a tool call."""
     replies = {"initialize": relay.request(1, "initialize", INITIALIZE)}
     relay.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     replies["tools/list"] = relay.request(2, "tools/list")
@@ -335,7 +314,6 @@ def round_trip(relay: Relay) -> dict[str, Any]:
 
 
 def round_trip_error(fake: Fake, replies: dict[str, Any], agent: str) -> str:
-    """Why a round trip did not go through the fake as `agent`; empty when it did."""
     if (replies["initialize"] or {}).get("id") != 1 or "result" not in (replies["initialize"] or {}):
         return f"initialize: {replies['initialize']}"
     if [t["name"] for t in ((replies["tools/list"] or {}).get("result") or {}).get("tools", [])] != ["get_profile"]:
@@ -344,7 +322,6 @@ def round_trip_error(fake: Fake, replies: dict[str, Any], agent: str) -> str:
     if (replies["tools/call"] or {}).get("id") != 3 or (result.get("structuredContent") or {}).get("user", {}).get(
             "email") != "pat@example.com":
         return f"tools/call: {replies['tools/call']}"
-    # The notification is answered by nothing: one line per request, each JSON-RPC.
     if len(replies["stdout"]) != 3:
         return f"stdout: {replies['stdout']}"
     methods = [r["method"] for r in fake.requests]
@@ -358,11 +335,10 @@ def round_trip_error(fake: Fake, replies: dict[str, Any], agent: str) -> str:
 
 
 class Home:
-    """A throwaway HOME with the plugin installed and a browser that consents."""
-
     def __init__(self, fake: Fake) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix="okwow-capture-e2e-"))
-        # The repository layout: Gemini CLI installs it whole, the other apps its plugin folder.
+        # EXTERNAL(Gemini CLI): installs the repository whole; the other apps install
+        # its plugin folder
         self.ext = self.dir / "ext"
         self.plugin = self.ext / "plugins" / "okwow"
         shutil.copytree(PLUGIN, self.plugin)
@@ -404,7 +380,6 @@ class Home:
         return path
 
     def codex_session(self, session_id: str, cwd: Path) -> Path:
-        """A Codex session file with planted secrets, for a session that started in cwd."""
         lines = []
         for line in fixture("planted-secrets-codex.jsonl").splitlines():
             entry = json.loads(line)
@@ -416,7 +391,6 @@ class Home:
         return path
 
     def session(self, session_id: str, cwd: Path) -> Path:
-        """A Claude Code session file with planted secrets, for a session in cwd."""
         lines = []
         for line in fixture("planted-secrets.jsonl").splitlines():
             entry = json.loads(line)
@@ -431,13 +405,12 @@ class Home:
     def fire(self, event: str, session_id: str = "", path: Path | str = "", cwd: Path | str = "",
              extra_env: dict[str, str] | None = None, app: str = "claude",
              project: Path | str | None = None) -> subprocess.CompletedProcess[str]:
-        """Run the hook command from hooks.json the way the app runs it: Claude Code
-        sets CLAUDE_PROJECT_DIR (the start folder, `project`, by default cwd); Codex
-        sets CLAUDE_PLUGIN_ROOT (in self.env), CLAUDE_PLUGIN_DATA and its own CODEX_* variables."""
         command = self.hooks[event][0]["hooks"][0]["command"]
         payload = {"hook_event_name": event, "session_id": session_id, "transcript_path": str(path), "cwd": str(cwd)}
         if app == "codex":
-            # The extra fields Codex Desktop 0.166 sends.
+            # EXTERNAL(Codex): hooks also get fields like these; its hook schema fixes
+            # SessionEnd's reason to "other"
+            # TODO: send "reason": "other", so that the fixture matches what Codex sends
             payload.update({"SessionStart": {"source": "startup", "model": "gpt-5", "permission_mode": "default"},
                             "SessionEnd": {"reason": "exit"},
                             "Stop": {"turn_id": "t1", "last_assistant_message": "done", "stop_hook_active": False},
@@ -447,18 +420,16 @@ class Home:
             if project != "":
                 app_env["CLAUDE_PROJECT_DIR"] = str(project or cwd)
         else:
-            # What Codex Desktop 0.166 sets for plugin hooks.
+            # EXTERNAL(Codex Desktop): seen in a 0.166 plugin hook's environment, not taken
+            # from its docs
             app_env = {"CLAUDE_PLUGIN_DATA": str(self.dir / "plugin-data"), "CODEX_SHELL": "1",
                        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "Codex Desktop"}
         return subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
                               capture_output=True, env={**self.env, **app_env, **(extra_env or {})}, timeout=15)
 
+    # EXTERNAL(Codex 0.139): expands no variables, runs the server in `cwd` under the
+    # plugin folder, and passes only a few variables plus those in `env_vars`
     def relay(self, app: str) -> Relay:
-        """Start the okWOW MCP server the way each app starts it. Claude Code expands
-        ${CLAUDE_PLUGIN_ROOT}, names the plugin folder in the server's environment and
-        runs it in the project folder. Codex 0.139 expands nothing, runs it in `cwd`
-        under the plugin folder, and passes only a few variables of its own plus those
-        named in `env_vars`. Gemini CLI expands ${extensionPath}."""
         if app == "gemini":
             server = json.loads((self.ext / "gemini-extension.json").read_text())["mcpServers"]["okwow"]
             args = [a.replace("${extensionPath}", str(self.ext)) for a in server["args"]]
@@ -469,7 +440,6 @@ class Home:
             return Relay([server["command"], *args], self.dir,
                          {**self.env, "CLAUDE_PLUGIN_ROOT": str(self.plugin), "CLAUDE_CODE_ENTRYPOINT": "cli"})
         env = {k: self.env[k] for k in ("HOME", "PATH", *server.get("env_vars", [])) if k in self.env}
-        # For the test only: no real Keychain, and the browser that consents.
         env.update({k: self.env[k] for k in ("OKWOW_CAPTURE_KEYCHAIN", "BROWSER")})
         cwd = self.plugin / server["cwd"] if "cwd" in server else self.dir
         return Relay([server["command"], *server["args"]], cwd, env)
@@ -480,7 +450,6 @@ class Home:
                               text=True, capture_output=True, env={**self.env, **(env or {})}, cwd=cwd, timeout=60)
 
     def start(self, *args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> Any:
-        """The `start` command's JSON, or its exit code and error when it prints none."""
         done = self.capture("start", *args, env=env, cwd=cwd)
         try:
             return json.loads(done.stdout) if done.returncode == 0 else {"exit": done.returncode, "error": done.stderr}
@@ -493,6 +462,10 @@ class Home:
 
     def token(self, agent: str = "claude") -> Path:
         return self.config / f"capture-token-{agent}.json"
+
+    def expire(self, agent: str = "claude") -> None:
+        saved = json.loads(self.token(agent).read_text())
+        self.token(agent).write_text(json.dumps({**saved, "expires_at": 0}))
 
     def stop(self) -> None:
         subprocess.run(["pkill", "-f", str(self.plugin)], check=False)
@@ -509,7 +482,6 @@ def wait(predicate: Callable[[], bool], seconds: float = 20) -> bool:
 
 
 def settle(seconds: float = 3) -> None:
-    """Time for a background upload that must not happen to have happened."""
     time.sleep(seconds)
 
 
@@ -543,7 +515,6 @@ def main() -> int:
         plain.mkdir()
         real = os.path.realpath
 
-        # One plugin for every app: the hook commands name none.
         commands = [h["command"] for groups in home.hooks.values() for g in groups for h in g["hooks"]]
         named = [c for c in commands if re.search(r"claude|codex", c.replace("CLAUDE_PLUGIN_ROOT", ""), re.I)
                  or not c.rstrip().endswith("okwow-capture\" hook")]
@@ -556,13 +527,10 @@ def main() -> int:
         case("OKWOW_MCP_URL points the plugin at another okWOW server", f"Server: {home.url}" in override.stdout,
              override.stdout + override.stderr)
 
-        # A fresh install does nothing until its first session start, then
-        # signs in once, on its own, and never asks again.
         home.fire("Stop", "s0", home.session("s0", app), app)
         settle(1)
         case("not signed in: a turn starts nothing and sends nothing",
              not home.token().exists() and fake.registrations == 0 and not fake.calls)
-        # A new session starts the MCP server and fires SessionStart at about the same time.
         first = home.relay("claude")
         refused = first.request(1, "initialize", INITIALIZE) or {}
         lines = first.close()
@@ -579,8 +547,7 @@ def main() -> int:
         shared = round_trip(home.relay("claude"))
         case("Claude Code's okWOW tools go through the relay with Claude Code's sign-in",
              not round_trip_error(fake, shared, "Claude Code"), round_trip_error(fake, shared, "Claude Code"))
-        saved = json.loads(home.token().read_text())
-        home.token().write_text(json.dumps({**saved, "expires_at": 0}))
+        home.expire()
         fake.grants.clear()
         relay = home.relay("claude")
         refreshed = relay.request(1, "initialize", INITIALIZE) or {}
@@ -614,7 +581,6 @@ def main() -> int:
              done.returncode == 0 and SPACE["label"] in done.stdout and home.token().exists(),
              done.stdout + done.stderr)
 
-        # On by default: a session ends and is saved to the default space.
         fake.reset()
         path = home.session("s1", app)
         home.fire("SessionEnd", "s1", path, app)
@@ -650,8 +616,6 @@ def main() -> int:
              title and not re.search(r"[\\/\x00-\x1f\x7f]", title) and all(w in title for w in ("fix", "api", "login")),
              title)
 
-        # The session moves: later hooks run in another folder, and the app gives
-        # no start folder of its own, so the first hook's folder is the start.
         fake.reset()
         moved = app / "packages" / "web"
         moved.mkdir(parents=True)
@@ -662,7 +626,6 @@ def main() -> int:
         start = call(fake, "create_content").get("session", {}).get("start") or {}
         case("a session that moves keeps the folder it started in", start.get("folder") == real(app), start)
 
-        # Claude Code's project folder wins over the hook's cwd, at every hook.
         fake.reset()
         path = home.session("s1p", app)
         home.fire("SessionEnd", "s1p", path, moved, project=app)
@@ -670,7 +633,6 @@ def main() -> int:
         start = call(fake, "create_content").get("session", {}).get("start") or {}
         case("the app's own start folder is used over the current folder", start.get("folder") == real(app), start)
 
-        # A session started in a subfolder of a worktree.
         fake.reset()
         tree = home.worktree(app, "app-feature")
         inside = tree / "pkg"
@@ -702,8 +664,6 @@ def main() -> int:
         start = call(fake, "create_content").get("session", {}).get("start")
         case("a folder outside git sends its folder only", start == {"folder": real(plain)}, start)
 
-        # Codex signs in on its own, as itself, at its first session. The sign-in
-        # every app once shared, as "okWOW plugin", is removed then.
         legacy = home.config / "capture-token.json"
         legacy.write_text(json.dumps({"server": home.url, "client_id": "client-0", "store": "file",
                                       "access_token": "legacy-access", "refresh_token": "legacy-refresh"}))
@@ -722,7 +682,6 @@ def main() -> int:
         case("the shared sign-in from before is removed after an app's first sign-in, and the user told to revoke it",
              not legacy.exists() and "okWOW plugin" in home.log(), home.log()[-600:])
 
-        # Each app's sessions upload with that app's sign-in.
         fake.reset()
         home.fire("SessionEnd", "s1c", home.session("s1c", app), app)
         wait(lambda: "create_content" in fake.tools())
@@ -733,8 +692,6 @@ def main() -> int:
         case("a Claude Code session uploads as Claude Code and a Codex session as Codex",
              signed == {"s1c": "Claude Code", "c1c": "Codex"}, signed)
 
-        # Each app's okWOW tools go through the relay with that app's own sign-in,
-        # answered as JSON or as an event stream.
         for sse in (False, True):
             fake.sse = sse
             for agent, name in (("claude", "Claude Code"), ("codex", "Codex")):
@@ -745,7 +702,6 @@ def main() -> int:
                      not round_trip_error(fake, replies, name), round_trip_error(fake, replies, name))
         fake.sse = False
 
-        # A token okWOW no longer takes: refreshed, then retried once.
         fake.reset()
         fake.grants.clear()
         fake.revoke("Codex")
@@ -753,7 +709,6 @@ def main() -> int:
         case("on a 401 the relay refreshes the app's sign-in and retries",
              not round_trip_error(fake, replies, "Codex") and fake.grants == [("refresh_token", "Codex")],
              {"grants": fake.grants, "error": round_trip_error(fake, replies, "Codex")})
-        # Refused as well: an error, and the other app's sign-in untouched.
         fake.refresh_ok = False
         fake.revoke("Codex")
         fake.grants.clear()
@@ -770,7 +725,22 @@ def main() -> int:
              {"reply": refused, "grants": fake.grants, "claude": round_trip_error(fake, still, "Claude Code")})
         home.capture("login", "--agent", "codex")
 
-        # Gemini CLI runs only the relay: its first use opens its own sign-in.
+        home.expire()
+        fake.grants.clear()
+        fake.renewal_seconds = 1
+        relays = [home.relay("claude") for _ in range(4)]
+        try:
+            for relay in relays:
+                relay.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INITIALIZE})
+            together = [relay.reply() or {} for relay in relays]
+        finally:
+            for relay in relays:
+                relay.close()
+            fake.renewal_seconds = 0
+        case("an app's processes that find its sign-in expired together renew it once, and all go through",
+             fake.grants == [("refresh_token", "Claude Code")] and all("result" in reply for reply in together),
+             {"grants": fake.grants, "replies": together})
+
         relay = home.relay("gemini")
         refused = relay.request(1, "initialize", INITIALIZE) or {}
         lines = relay.close()
@@ -785,8 +755,6 @@ def main() -> int:
              gemini_signed_in and not round_trip_error(fake, replies, "Gemini CLI"),
              {"clients": fake.clients, "error": round_trip_error(fake, replies, "Gemini CLI")})
 
-        # Codex: the start comes from the session file's session_meta, not from the
-        # hook's cwd or a project folder inherited from another app's environment.
         fake.reset()
         codex_path = home.codex_session("c1", app)
         home.fire("SessionStart", "c1", codex_path, moved, app="codex",
@@ -804,8 +772,6 @@ def main() -> int:
         leaks = sorted(k for k, v in secrets.items() if v in body)
         case("no planted secret in a Codex session is uploaded", bool(body) and not leaks, leaks)
 
-        # Two sessions end back to back while okWOW is slow: the second
-        # session's sweep waits for the first instead of dropping its session.
         fake.reset()
         fake.on_settings = lambda: time.sleep(1.5)
         home.fire("SessionEnd", "s1a", home.session("s1a", app), app)
@@ -815,8 +781,6 @@ def main() -> int:
         ids = sorted(c["arguments"]["session"]["id"] for c in fake.calls if c["name"] == "create_content")
         case("two sessions that end back to back are both saved", both and ids == ["s1a", "s1b"], fake.tools())
 
-        # Settings are asked before the messages are read: a turn written while
-        # okWOW answers is in the upload.
         fake.reset()
         path = home.session("s1o", app)
 
@@ -833,8 +797,6 @@ def main() -> int:
         case("okWOW is asked before the session's messages are read",
              "written-after-settings" in b"".join(fake.puts).decode(), fake.tools())
 
-        # okWOW skips sessions that started in this repository: nothing past
-        # the start is read, nothing is sent.
         fake.reset()
         fake.decide = lambda start: "skip" if under(start, "github.com/acme/secret") else "send"
         home.fire("SessionEnd", "s4", home.session("s4", secret), secret)
@@ -850,7 +812,6 @@ def main() -> int:
              home.log().count("skip claude:s4") == 1 and "skip codex:c4" in home.log()
              and "error claude:s4" not in home.log(), home.log()[-600:])
 
-        # Paused in okWOW: skip for every start.
         fake.reset()
         fake.decide = lambda start: "skip"
         fake.reason = "paused"
@@ -864,7 +825,6 @@ def main() -> int:
         fake.decide = lambda start: "send"
         fake.reason = "rule"
 
-        # send with no space: nothing is uploaded.
         fake.reset()
         fake.space = None
         home.fire("SessionEnd", "s5n", home.session("s5n", app), app)
@@ -873,7 +833,6 @@ def main() -> int:
              fake.tools())
         fake.space = SPACE
 
-        # An older server with no settings tool: fail closed.
         fake.reset()
         fake.has_settings_tool = False
         home.fire("SessionEnd", "s6", home.session("s6", app), app)
@@ -881,7 +840,6 @@ def main() -> int:
         case("a server without capture settings gets nothing", not fake.puts, fake.tools())
         fake.has_settings_tool = True
 
-        # A file outside the harness's session folders, directly or by symlink.
         fake.reset()
         outside = home.dir / "notes.jsonl"
         shutil.copy(home.session("s7", app), outside)
@@ -893,7 +851,6 @@ def main() -> int:
         case("a session file outside ~/.claude/projects is never read or sent",
              not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
 
-        # A non-https upload URL off this machine.
         fake.reset()
         fake.upload_url = lambda base: "http://198.51.100.7/upload/1"
         home.fire("SessionEnd", "s9", home.session("s9", app), app)
@@ -902,7 +859,6 @@ def main() -> int:
              fake.tools())
         fake.upload_url = lambda base: f"{base}/upload/1"
 
-        # The configured server swapped for another host.
         fake.reset()
         config = home.config / "capture.json"
         saved_config = config.read_text() if config.exists() else None
@@ -916,7 +872,6 @@ def main() -> int:
         case("a server outside okwow.ai is refused", refused.returncode != 0 and not fake.calls,
              refused.stderr.strip())
 
-        # A token file others can read is not trusted.
         fake.reset()
         home.token().chmod(0o644)
         loose_token = home.capture("upload", str(home.session("s11", app)))
@@ -924,7 +879,6 @@ def main() -> int:
         case("a token file readable by others is refused", loose_token.returncode != 0 and not fake.calls,
              loose_token.stderr.strip())
 
-        # Background runs ignore PYTHON* variables.
         fake.reset()
         inject = home.dir / "inject"
         inject.mkdir()
@@ -934,8 +888,6 @@ def main() -> int:
         wait(lambda: "create_content" in fake.tools())
         case("PYTHONPATH cannot inject code into the hook or its uploads", not marker.exists())
 
-        # `start` prints where this session started, for the agent to pass to
-        # okWOW's rule tools; it sends nothing itself.
         fake.reset()
         registrations = fake.registrations
         app_start = {"folder": real(app), "repository": "github.com/acme/app", "repository_root": real(app)}
@@ -970,8 +922,6 @@ def main() -> int:
              fake.tools())
 
 
-
-        # Headless sign-in: print an authorize URL now, finish with the code later.
         loader = importlib.machinery.SourceFileLoader("okwow_capture_under_test", str(PLUGIN / "scripts" / "okwow-capture"))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         sys.modules[loader.name] = module
@@ -1012,7 +962,6 @@ def main() -> int:
             return done, dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(found.group(0)).query)) if found else {}
 
         def consent(query: dict[str, str]) -> tuple[str, str]:
-            """What the browser does at the authorize URL: the code and state okWOW's page shows."""
             conn = http.client.HTTPConnection(urllib.parse.urlsplit(fake.base).netloc)
             conn.request("GET", "/authorize?" + urllib.parse.urlencode(query))
             location = urllib.parse.urlsplit(conn.getresponse().getheader("Location") or "")
@@ -1052,8 +1001,7 @@ def main() -> int:
              and oct(home.token("gemini").stat().st_mode & 0o777) == "0o600", sorted(saved))
         fake.reset()
         fake.grants.clear()
-        saved["expires_at"] = 0
-        home.token("gemini").write_text(json.dumps(saved))
+        home.expire("gemini")
         replies = round_trip(home.relay("gemini"))
         case("a headless sign-in refreshes like any other",
              fake.grants == [("refresh_token", "Gemini CLI")] and not round_trip_error(fake, replies, "Gemini CLI"),
@@ -1176,15 +1124,12 @@ def main() -> int:
         if saved_config is not None:
             (home.config / "capture.json").write_bytes(saved_config)
 
-        # Codex runs the plugin's own hooks: nothing writes its hooks file.
         gone = home.capture("install-codex")
         case("there is no install-codex command", gone.returncode != 0 and "invalid choice" in gone.stderr,
              gone.stderr.strip())
         case("nothing writes ~/.codex/hooks.json", not (home.dir / ".codex" / "hooks.json").exists(),
              sorted(str(p) for p in (home.dir / ".codex").iterdir()))
 
-        # okWOW memory, per app: its sessions start with the okWOW groups its own
-        # connection reads, in its own mode, instead of its own memory.
         for agent in ("claude", "codex"):
             if not home.token(agent).exists():
                 home.capture("login", "--agent", agent)
