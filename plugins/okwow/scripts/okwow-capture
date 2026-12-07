@@ -1553,10 +1553,10 @@ def command_login(args: argparse.Namespace) -> None:
               f"with the code okWOW shows (within {PENDING_MINUTES} minutes):\n"
               f"{headless_start(url, args.agent, args.redirect_uri, pinned)}")
         return
-    if pinned:
-        write_json(CONFIG_FILE, {**config(), "server": url})
     ask_once(args.agent)
     outcome = headless_finish(args.agent, args.finish) if args.finish else login(url, args.agent)
+    if pinned:  # only once the sign-in has succeeded, so a failed one leaves the pin as it was
+        write_json(CONFIG_FILE, {**config(), "server": url})
     print(f"Signed {AGENTS[args.agent]} in to okWOW as {outcome.get('email') or 'you'}. Its okWOW tools use this "
           "sign-in too: new sessions pick it up; in a session that is already open, reconnect the okwow MCP server.")
     print(describe(outcome["settings"]))

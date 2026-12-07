@@ -1108,12 +1108,18 @@ def main() -> int:
         # Headless: only a start made with --server pins, and only when it finishes.
         saved_config = (home.config / "capture.json").read_bytes() if (home.config / "capture.json").exists() else None
 
-        def headless_pin(*flags: str) -> Any:
+        def headless_pin(*flags: str, finish: Callable[[str, str], str] = lambda code, state: f"{code}#{state}",
+                         expire: bool = False) -> Any:
             (home.config / "capture.json").unlink(missing_ok=True)
             _, query = start_headless("--redirect-uri", redirect, *flags)
             started = (home.config / "capture.json").exists()
             code, state = consent(query)
-            home.capture("login", "--agent", "gemini", "--finish", f"{code}#{state}")
+            if expire:
+                data = json.loads(pending.read_text())
+                data["created_at"] -= 11 * 60
+                pending.write_text(json.dumps(data))
+                pending.chmod(0o600)
+            home.capture("login", "--agent", "gemini", "--finish", finish(code, state))
             found = home.config / "capture.json"
             return started, json.loads(found.read_text()).get("server") if found.exists() else None
 
@@ -1121,6 +1127,10 @@ def main() -> int:
              headless_pin("--server", home.url) == (False, home.url))
         case("headless sign-in without --server never pins, even with OKWOW_MCP_URL set",
              headless_pin() == (False, None))
+        case("headless start with --server and a finish with the wrong state pins nothing",
+             headless_pin("--server", home.url, finish=lambda code, state: f"{code}#wrong-{state}") == (False, None))
+        case("headless start with --server and an expired finish pins nothing",
+             headless_pin("--server", home.url, expire=True) == (False, None))
         if saved_config is not None:
             (home.config / "capture.json").write_bytes(saved_config)
 
