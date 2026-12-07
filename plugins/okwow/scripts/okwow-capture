@@ -697,6 +697,8 @@ _CODE_VALUE = re.compile(
 )
 
 
+# TODO: pin `secret: supersecret` in tests/fixtures/kept.json, so that word-only values
+# under a lowercase secret name visibly go out unredacted (passwords and CAPS never)
 def named_code(name: str, value: str) -> bool:
     return not name.isupper() and bool(_CODE_VALUE.fullmatch(value))
 
@@ -1292,6 +1294,8 @@ MEMORY_INDEX_URI = "okwow://memory/index/all"
 # EXTERNAL(Claude Code, Codex): each app limits what a session-start hook may add
 MEMORY_BLOCK_CHARS = 9_000
 FIRST_INDEX_TIMEOUT = 2.5
+# TODO: read MODES from skills/setup/references/agent-instructions.md, so that the two
+# wordings of the mode rules cannot drift apart
 MODES = {
     "private": "Private: saves are the user's alone, and saves in the organization are refused. "
                "A task is the space's in either mode.",
@@ -1700,6 +1704,8 @@ def command_memory(args: argparse.Namespace) -> None:
     if args.action == "on":
         access_token(agent, server())
         if where().parent.is_dir():
+            # TODO: add a check_capture case for `memory on` twice then `off`, so that a
+            # second on never saves our own False as the setting to restore
             previous = settings["restore"] if settings.get("on") else get(where())
             put(where(), False)
             print(f"Turned off {name}'s own memory in {where()}.")

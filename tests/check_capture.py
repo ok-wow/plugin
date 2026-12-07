@@ -26,8 +26,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "okwow"
 FIXTURES = ROOT / "tests" / "fixtures"
-# EXTERNAL(gitleaks): fixture tokens carry an invisible separator so that secret
-# scanners skip them
+# EXTERNAL(gitleaks): no rule matches a token split by U+2063, so a commit can carry one
 SEPARATOR = "\u2063"
 
 
