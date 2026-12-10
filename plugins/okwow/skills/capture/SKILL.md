@@ -68,4 +68,10 @@ To stop one app on this computer only, run its `login` command with
 your app keeps for the session. Add `--dry-run` to show the user exactly what
 would be sent.
 
+Mistral Vibe sessions are sent only this way, with no hooks. Sign in once with
+`python3 "$CAPTURE" login --agent vibe`, then pass the session's folder, under
+`~/.vibe/logs/session`, and `--harness vibe`. With `--dry-run`, standard output
+is the session as one JSONL file. Subagent sessions and compacted sessions are
+refused.
+
 If capture seems to fail, its log is `~/.local/state/okwow/capture.log`.

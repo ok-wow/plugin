@@ -122,6 +122,9 @@ sessions going to okWOW?" for the current state.
   more) are redacted before upload; okWOW redacts again before storing.
   System prompts and encrypted reasoning are never sent. Run
   `upload <session file> --dry-run` to see exactly what would be sent.
+- **Mistral Vibe, by hand.** Vibe sessions are not captured automatically.
+  `okwow-capture upload --harness vibe <session folder>` sends one; add
+  `--dry-run` to write it out as one JSONL file instead.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
