@@ -911,7 +911,7 @@ class Session:
         if kind not in KEEP_CLAUDE_LINES:
             return None
         if kind == "custom-title":
-            self.title = entry.get("customTitle") or self.title
+            self.title = redact(entry.get("customTitle") or "") or self.title
             return {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
         if entry.get("isSidechain"):
             return None
@@ -1123,6 +1123,17 @@ def mark(key: str, app: App, path: Path, **fields: Any) -> None:
         write_json(STATE_FILE, current)
 
 
+def chat_arguments(app: App, session: Session, start: Optional[dict[str, str]]) -> dict[str, Any]:
+    info: dict[str, Any] = {"id": session.id, "agent": app.agent}
+    if start:
+        info.update(label=redact(session_label(app, start)), start=start)
+    arguments: dict[str, Any] = {"kind": "chat", "session": info}
+    title = " ".join(re.sub(r"[\\/\x00-\x1f\x7f]", " ", session.title).split())[:200]
+    if title:
+        arguments["title"] = title
+    return arguments
+
+
 SKIP_REASONS = {
     "paused": "session capture is paused in okWOW",
     "rule": "okWOW's rule for sessions started in {} is Don't send",
@@ -1140,8 +1151,7 @@ def upload(
         session = Session(app, path)
         with contextlib.suppress(CaptureError, OSError):
             start = start or session_start(app.file_start(path))
-        info = {"id": session.id, "agent": app.agent, **({"start": start} if start else {})}
-        arguments = {"kind": "chat", "session": info}
+        arguments = chat_arguments(app, session, start)
         sys.stderr.write(json.dumps({**arguments, "lines": len(session.lines), "bytes": len(session.payload())}, indent=2) + "\n")
         sys.stdout.buffer.write(session.payload())
         return None
@@ -1159,17 +1169,13 @@ def upload(
     session = Session(app, path)
     if not session.id:
         raise CaptureError(f"{path} has no session id")
-    info = {"id": session.id, "label": session_label(app, start), "agent": app.agent, "start": start}
     if not session.first_prompt:
         log(f"skip {key}: no prompt from you yet")
         return None
     payload = session.payload()
     if len(payload) > MAX_UPLOAD_BYTES:
         raise CaptureError(f"{path} is {len(payload)} bytes after trimming; okWOW takes at most {MAX_UPLOAD_BYTES}")
-    arguments: dict[str, Any] = {"kind": "chat", "session": info}
-    title = " ".join(re.sub(r"[\\/\x00-\x1f\x7f]", " ", session.title).split())[:200]
-    if title:
-        arguments["title"] = title
+    arguments = chat_arguments(app, session, start)
     prepared = mcp.call("prepare_upload", {
         "filename": f"{session.id}.jsonl", "size_bytes": len(payload), "content_type": "text/plain", "start": start,
     })
