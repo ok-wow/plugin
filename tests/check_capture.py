@@ -606,13 +606,18 @@ def main() -> int:
         fake.reset()
         titled = home.session("s1t", app)
         with titled.open("a") as f:
-            f.write(json.dumps({"type": "custom-title", "customTitle": "fix/api\\retry:\tlogin", "sessionId": "s1t"}) + "\n")
+            f.write(json.dumps({"type": "custom-title", "sessionId": "s1t",
+                                "customTitle": f"fix/api\\retry:\tlogin {secrets['aws']} {secrets['gh']}"}) + "\n")
         home.fire("SessionEnd", "s1t", titled, app)
         wait(lambda: "create_content" in fake.tools())
         title = call(fake, "create_content").get("title", "")
         case("a session title with path separators or control characters is still saved, as a plain name",
              title and not re.search(r"[\\/\x00-\x1f\x7f]", title) and all(w in title for w in ("fix", "api", "login")),
              title)
+        arguments = json.dumps([c["arguments"] for c in fake.calls])
+        leaks = sorted(k for k, v in secrets.items() if v in arguments)
+        case("no planted secret reaches okWOW's tool arguments, the session title included",
+             "[REDACTED" in title and not leaks, leaks or title)
 
         fake.reset()
         moved = app / "packages" / "web"
