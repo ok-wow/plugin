@@ -879,8 +879,48 @@ def scrub(value: Any) -> Any:
     return value
 
 
+def entry_time(entry: dict[str, Any]) -> Optional[datetime]:
+    value = entry.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        # EXTERNAL(CPython 3.9): fromisoformat reads no trailing Z
+        found = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return found if found.tzinfo else found.replace(tzinfo=timezone.utc)
+
+
+def read_pauses(settings: dict[str, Any]) -> list[tuple[datetime, Optional[datetime]]]:
+    found = []
+    for pause in settings.get("pauses") or []:
+        started = entry_time({"timestamp": pause.get("started_at")})
+        ended = entry_time({"timestamp": pause.get("ended_at")})
+        if started is None or (pause.get("ended_at") is not None and ended is None):
+            raise CaptureError(f"okWOW sent a pause it does not date: {pause}")
+        found.append((started, ended))
+    return found
+
+
+def outside_pauses(
+    entries: list[dict[str, Any]], pauses: list[tuple[datetime, Optional[datetime]]]
+) -> list[dict[str, Any]]:
+    times = [entry_time(entry) for entry in entries]
+    if not any(times):
+        raise CaptureError("capture was paused at some point and this session's records carry no time")
+    known = next(at for at in times if at is not None)
+    kept = []
+    for entry, at in zip(entries, times):
+        known = at or known
+        if not any(start <= known and (end is None or known < end) for start, end in pauses):
+            kept.append(entry)
+    return kept
+
+
 class Session:
-    def __init__(self, app: "App", path: Path) -> None:
+    def __init__(
+        self, app: "App", path: Path, pauses: Optional[list[tuple[datetime, Optional[datetime]]]] = None
+    ) -> None:
         self.agent = app.agent
         self.id = ""
         self.title = ""
@@ -888,11 +928,15 @@ class Session:
         self.started = ""
         self.lines: list[str] = []
         self._secret_calls: set[str] = set()
+        entries = []
         for raw in path.open(encoding="utf-8", errors="replace"):
             try:
                 entry = json.loads(raw)
             except ValueError:
                 continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+        for entry in outside_pauses(entries, pauses) if pauses else entries:
             kept = app.parse(self, entry)
             if kept is not None:
                 self.started = self.started or kept.get("timestamp", "")
@@ -1166,7 +1210,7 @@ def upload(
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
-    session = Session(app, path)
+    session = Session(app, path, read_pauses(settings))
     if not session.id:
         raise CaptureError(f"{path} has no session id")
     if not session.first_prompt:
