@@ -55,6 +55,7 @@ class Fake:
     def __init__(self) -> None:
         self.decide: Callable[[Any], str] = lambda start: "send"
         self.reason = "rule"
+        self.pauses: list[dict[str, Any]] = []
         self.space: dict[str, Any] | None = SPACE
         self.settings_url = "https://app.example/settings/authorized-apps"
         self.on_settings: Callable[[], None] = lambda: None
@@ -236,7 +237,7 @@ class Fake:
                     action = fake.decide(start)
                     return ok({"action": action, "in": fake.space if action == "send" else None,
                                "reason": None if action == "send" else fake.reason,
-                               "settings_url": fake.settings_url})
+                               "settings_url": fake.settings_url, "pauses": fake.pauses})
                 if name in ("prepare_upload", "create_content") and "in" in arguments:
                     return refuse("capture sent its own space")
                 if name in ("prepare_upload", "create_content") and fake.decide(start) != "send":
@@ -827,6 +828,28 @@ def main() -> int:
              and "s5: okWOW's rule" not in home.log(), home.log()[-400:])
         fake.decide = lambda start: "send"
         fake.reason = "rule"
+
+        fake.reset()
+        fake.pauses = [{"started_at": "2026-11-01T11:00:00+00:00", "ended_at": "2026-11-01T12:00:00+00:00"}]
+        paused = home.projects / "s5p.jsonl"
+        turns = [("2026-11-01T10:59:59.500Z", "before-the-pause"), ("2026-11-01T11:00:00.000Z", "during-the-pause"),
+                 ("2026-11-01T12:00:00.000Z", "after-the-pause")]
+        with paused.open("w") as f:
+            for at, text in turns:
+                for kind in ("user", "assistant"):
+                    f.write(json.dumps({"type": kind, "sessionId": "s5p", "cwd": str(app), "timestamp": at,
+                                        "message": {"role": kind, "content": f"{kind} {text}"}}) + "\n")
+                if text == "during-the-pause":
+                    f.write(json.dumps({"type": "custom-title", "customTitle": "title-during-the-pause",
+                                        "sessionId": "s5p"}) + "\n")
+        home.fire("SessionEnd", "s5p", paused, app)
+        wait(lambda: "create_content" in fake.tools())
+        body = b"".join(fake.puts).decode()
+        sent = json.dumps([c["arguments"] for c in fake.calls]) + body
+        case("a session resumed after a pause sends what came before and after it, and nothing written inside it",
+             "before-the-pause" in body and "after-the-pause" in body and "during-the-pause" not in sent,
+             body[-600:])
+        fake.pauses = []
 
         fake.reset()
         fake.space = None
