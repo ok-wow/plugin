@@ -121,7 +121,8 @@ sessions going to okWOW?" for the current state.
   credentials (`.env`, keys, `printenv`, `gh auth token`, Terraform state and
   more) are redacted before upload; okWOW redacts again before storing.
   System prompts and encrypted reasoning are never sent. Run
-  `upload <session file> --dry-run` to see exactly what would be sent.
+  `upload <session file> --dry-run` to inspect the locally redacted session
+  offline (it does not fetch server pause windows).
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
