@@ -918,24 +918,32 @@ def pause_flags(
 
 class Session:
     def __init__(
-        self, app: "App", path: Path, pauses: Optional[list[tuple[datetime, Optional[datetime]]]] = None
+        self,
+        app: "App",
+        path: Path,
+        pauses: Optional[list[tuple[datetime, Optional[datetime]]]] = None,
+        keep_lines: bool = True,
     ) -> None:
         self.agent = app.agent
         self.id = ""
         self.title = ""
         self.first_prompt = ""
         self.started = ""
+        self.last_entry_at: Optional[datetime] = None
+        self.source_bytes = 0
         self.lines: list[str] = []
         self._secret_calls: set[str] = set()
         self._paused_calls: set[str] = set()
         entries = []
-        for raw in path.open(encoding="utf-8", errors="replace"):
-            try:
-                entry = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(entry, dict):
-                entries.append(entry)
+        with path.open("rb") as f:
+            for raw in f:
+                self.source_bytes += len(raw)
+                try:
+                    entry = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    entries.append(entry)
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         for entry, paused in zip(entries, flags):
             if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
@@ -944,7 +952,9 @@ class Session:
             kept = app.parse(self, entry)
             if kept is not None:
                 self.started = self.started or kept.get("timestamp", "")
-                self.lines.append(json.dumps(scrub(kept), ensure_ascii=False))
+                self.last_entry_at = entry_time(kept) or self.last_entry_at
+                if keep_lines:
+                    self.lines.append(json.dumps(scrub(kept), ensure_ascii=False))
 
     def _record_paused_calls(self, agent: str, entry: dict[str, Any]) -> None:
         if agent == "claude":
@@ -1207,6 +1217,14 @@ def mark(key: str, app: App, path: Path, **fields: Any) -> None:
         write_json(STATE_FILE, current)
 
 
+def note(key: str, app: App, path: Path, **fields: Any) -> None:
+    with locked():
+        current = state()
+        record = current["sessions"].setdefault(key, {"harness": app.name, "path": str(path), "seen_at": time.time()})
+        record.update(fields)
+        write_json(STATE_FILE, current)
+
+
 def chat_arguments(app: App, session: Session, start: Optional[dict[str, str]]) -> dict[str, Any]:
     info: dict[str, Any] = {"id": session.id, "agent": app.agent}
     if start:
@@ -1240,13 +1258,16 @@ def upload(
         sys.stdout.buffer.write(session.payload())
         return None
     path = session_file(app, path)
+    key = key or session_key(app, path.stem)
+    if not (state()["sessions"].get(key) or {}).get("eligible_at"):
+        note(key, app, path, eligible_at=time.time())
     start = start or session_start(app.file_start(path))
     mcp = MCP(server(), app.name)
     settings = mcp.call("get_session_capture", {"start": start})
-    key = key or session_key(app, path.stem)
     if settings.get("action") != "send":
         log(f"skip {key}: {SKIP_REASONS.get(settings.get('reason'), SKIP_REASONS[None]).format(start['folder'])}")
-        mark(key, app, path, start=start, skipped="skip")
+        mark(key, app, path, start=start, skipped="skip", skip_reason=settings.get("reason") or "rule",
+             eligible_at=None)
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
@@ -1255,6 +1276,7 @@ def upload(
         raise CaptureError(f"{path} has no session id")
     if not session.first_prompt:
         log(f"skip {key}: no prompt from you yet")
+        note(key, app, path, eligible_at=None)
         return None
     payload = session.payload()
     if len(payload) > MAX_UPLOAD_BYTES:
@@ -1267,7 +1289,14 @@ def upload(
     if status not in (200, 201, 204):
         raise CaptureError(f"Upload PUT failed ({status})")
     receipt = mcp.call("create_content", {**arguments, "upload": prepared.get("upload_id") or prepared.get("id")})
-    mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None)
+    eligible_at = (state()["sessions"].get(key) or {}).get("eligible_at") or time.time()
+    evidence = {
+        "version": receipt.get("version"), "duplicate": bool(receipt.get("duplicate")), "at": time.time(),
+        "eligible_at": eligible_at, "bytes": len(payload), "source_bytes": session.source_bytes,
+        "answer_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
+    }
+    mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None, eligible_at=None,
+         receipt=evidence)
     log(f"uploaded {key} as {receipt.get('id')}" + (" (nothing new)" if receipt.get("duplicate") else ""))
     return receipt
 
@@ -1744,6 +1773,139 @@ def command_status(_: argparse.Namespace) -> None:
     print(f"Sessions seen: {len(sessions)}, saved as chats: {sent}. Log: {LOG_FILE}")
 
 
+COVERAGE_STATES = {
+    "complete": "sent, okWOW's receipt covers the whole file",
+    "late": "sent, then written to again, and idle since",
+    "late_pending": "sent, then written to again, not idle yet",
+    "pending": "not sent, not idle yet",
+    "overdue": "not sent though idle, and capture never tried",
+    "stalled": "capture tried to send it and got no receipt",
+    "excluded_paused": "skipped: capture was paused",
+    "excluded_rule": "skipped: a rule says Don't send",
+    "excluded_default": "skipped: no rule, and Everything else is Don't send",
+    "excluded_unrecorded": "skipped, reason not recorded",
+    "unknown_scope": "unknown: capture could not tell where it started",
+    "unseen": "unknown: no hook ever reported it",
+    "legacy": "unknown: sent before receipts were recorded",
+    "unreadable": "unknown: could not be read",
+}
+
+
+def percentiles(values: list[float]) -> dict[str, Any]:
+    ordered = sorted(values)
+    if not ordered:
+        return {"n": 0, "p50": None, "p95": None}
+    ranks = {name: max(0, math.ceil(q * len(ordered)) - 1) for name, q in (("p50", 0.5), ("p95", 0.95))}
+    return {"n": len(ordered), **{name: round(ordered[rank], 1) for name, rank in ranks.items()}}
+
+
+def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float, now: float, idle: float) -> str:
+    if record is None:
+        return "unseen"
+    receipt = record.get("receipt")
+    if receipt:
+        if receipt.get("source_bytes", 0) >= size:
+            return "complete"
+        return "late_pending" if now - modified < idle else "late"
+    if record.get("eligible_at"):
+        return "stalled"
+    if record.get("skipped"):
+        return f"excluded_{record.get('skip_reason')}" if record.get("skip_reason") in ("paused", "rule", "default") \
+            else "excluded_unrecorded"
+    if record.get("chat"):
+        return "legacy"
+    if not record.get("start"):
+        return "unknown_scope"
+    return "pending" if now - modified < idle else "overdue"
+
+
+def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
+    now = now or time.time()
+    since = now - days * 86400
+    idle = 60 * config().get("idle_minutes", DEFAULT_IDLE_MINUTES)
+    records: dict[str, dict[str, Any]] = {}
+    for record in state()["sessions"].values():
+        with contextlib.suppress(OSError, ValueError):
+            records[os.path.realpath(record.get("path", ""))] = record
+    report: dict[str, Any] = {"days": days, "agents": {}}
+    for app in APPS.values():
+        counts: Counter[str] = Counter()
+        ids: Counter[str] = Counter()
+        found: set[str] = set()
+        for root in app.session_dirs():
+            for path in sorted(Path(root).rglob("*.jsonl")) if Path(root).is_dir() else []:
+                real = os.path.realpath(path)
+                try:
+                    info = os.stat(real)
+                except OSError:
+                    continue
+                if real in found or info.st_mtime < since or not stat.S_ISREG(info.st_mode):
+                    continue
+                found.add(real)
+                counts["files"] += 1
+                try:
+                    if info.st_size > MAX_SESSION_BYTES:
+                        raise CaptureError("too large")
+                    session = Session(app, Path(real), keep_lines=False)
+                except Exception:  # noqa: BLE001
+                    counts["unreadable"] += 1
+                    counts["eligible"] += 1
+                    continue
+                if not session.id or not session.first_prompt:
+                    counts["ineligible"] += 1
+                    continue
+                counts["eligible"] += 1
+                ids[session.id] += 1
+                counts[coverage_state(records.get(real), info.st_size, info.st_mtime, now, idle)] += 1
+        sent: list[dict[str, Any]] = [
+            r["receipt"] for r in state()["sessions"].values()
+            if r.get("harness") == app.name and isinstance(r.get("receipt"), dict) and r["receipt"].get("at", 0) >= since
+        ]
+        missing = sum(
+            1 for real, r in records.items()
+            if r.get("harness") == app.name and not os.path.exists(real)
+            and max(r.get("seen_at", 0), r.get("handled_at", 0)) >= since
+        )
+        report["agents"][app.agent] = {
+            "files": counts.pop("files", 0),
+            "ineligible": counts.pop("ineligible", 0),
+            "eligible": counts.pop("eligible", 0),
+            "states": {name: counts[name] for name in COVERAGE_STATES if counts[name]},
+            "duplicate_ids": sum(n - 1 for n in ids.values() if n > 1),
+            "records_without_file": missing,
+            "receipts": len(sent),
+            "duplicate_receipts": sum(1 for r in sent if r.get("duplicate")),
+            "sent_bytes": sum(r.get("bytes", 0) for r in sent),
+            "seconds_from_answer": percentiles([r["at"] - r["answer_at"] for r in sent if r.get("answer_at")]),
+            "seconds_from_eligible": percentiles([r["at"] - r["eligible_at"] for r in sent if r.get("eligible_at")]),
+        }
+    return report
+
+
+def command_coverage(args: argparse.Namespace) -> None:
+    report = coverage(args.days)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return
+    print(f"Capture coverage over the last {args.days:g} days, from this machine's files and okWOW's receipts.")
+    for agent, found in report["agents"].items():
+        eligible = found["eligible"]
+        complete = found["states"].get("complete", 0)
+        share = f"{100 * complete / eligible:.0f}%" if eligible else "n/a"
+        print(f"\n{agent}: {eligible} sessions with a prompt from you, {complete} complete ({share})")
+        for name, count in found["states"].items():
+            print(f"  {count:5}  {COVERAGE_STATES[name]}")
+        print(f"  {found['ineligible']:5}  files with no prompt from you (not counted)")
+        for label, key in (("same session in two files", "duplicate_ids"),
+                           ("receipts that saved nothing new", "duplicate_receipts"),
+                           ("records whose file is gone", "records_without_file")):
+            if found[key]:
+                print(f"  {found[key]:5}  {label}")
+        answer, eligible_s = found["seconds_from_answer"], found["seconds_from_eligible"]
+        print(f"  sent {found['sent_bytes']} bytes in {found['receipts']} receipts; seconds from the last answer "
+              f"p50 {answer['p50']} p95 {answer['p95']}, from becoming due p50 {eligible_s['p50']} p95 {eligible_s['p95']}")
+
+
 def current_start(env: Mapping[str, str]) -> dict[str, str]:
     folder = ""
     for app in APPS.values():
@@ -1855,6 +2017,11 @@ def main() -> None:
     p.add_argument("--agent", required=True, choices=agents, help="the app that runs it")
     p.set_defaults(run=command_mcp)
     sub.add_parser("status", help="show where sessions go and what was sent").set_defaults(run=command_status)
+    p = sub.add_parser("coverage", help="count this machine's sessions against okWOW's receipts, offline; "
+                                        "prints counts only, no paths, ids or content")
+    p.add_argument("--days", type=float, default=7, help="look at sessions written in this many days (default 7)")
+    p.add_argument("--json", action="store_true", help="print the counts as JSON")
+    p.set_defaults(run=command_coverage)
     p = sub.add_parser("start", help="print where this session started, as okWOW's capture rules match it "
                        "(sends nothing)")
     p.add_argument("--folder", help="a folder to print the start for, instead of this session's")
