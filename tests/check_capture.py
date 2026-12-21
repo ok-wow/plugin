@@ -604,6 +604,11 @@ def main() -> int:
         order = fake.tools()
         case("settings are read before anything is sent",
              order[:1] == ["get_session_capture"], order)
+        done = home.capture("coverage", "--json")
+        counted = json.loads(done.stdout or "{}").get("agents", {}).get("Claude Code", {})
+        case("an upload leaves okWOW's receipt for coverage to count",
+             counted.get("receipts", 0) >= 1 and counted.get("states", {}).get("complete", 0) >= 1
+             and counted.get("sent_bytes", 0) > 0, done.stdout or done.stderr)
         fake.reset()
         titled = home.session("s1t", app)
         with titled.open("a") as f:
