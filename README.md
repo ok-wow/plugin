@@ -108,8 +108,9 @@ minutes; if you resume it, the new turns are added to the same chat.
 There is nothing to set up. The first session in each app after you install
 the plugin opens okWOW in your browser once to sign that app in, the same
 sign-in its okWOW tools use. From then on each session is routed by where it
-started: its folder, and inside git its remote and repository root. With no
-rules, sessions go to your default space
+started: its folder, and inside git its remote and repository root. A session
+is sent only when a rule covers its folder or repository; unapproved folders
+are held locally until you add a rule
 ([Choose where sessions go](#choose-where-sessions-go)). Ask your agent "are my
 sessions going to okWOW?" for the current state.
 
@@ -126,10 +127,17 @@ sessions going to okWOW?" for the current state.
 - **Paused means never sent.** okWOW keeps every time you paused capture.
   Lines a session wrote while capture was paused are left out of every later
   upload, and okWOW drops them again on import.
+- **Explicit folder approval and project boundaries.** A session is sent only
+  when a rule covers its folder or repository; unapproved folders are held
+  locally (and asked about once on session start) until you approve or dismiss
+  them. If a turn crosses into an excluded or unapproved project (including via
+  a symlink), that turn and everything after it are held locally. Subagents are
+  checked independently of their parent session.
 - **Check what was saved.** `coverage` counts this machine's session files
   from the last 7 days against okWOW's receipts: complete, written to after
-  sending, waiting, skipped and why, and unknown. It works offline and prints
-  counts only, never paths, ids or content.
+  sending, waiting, held for approval or project boundaries, skipped and why,
+  and unknown. It works offline and prints counts only, never paths, ids or
+  content.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's

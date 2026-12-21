@@ -897,6 +897,165 @@ def main() -> int:
         fake.pauses = []
 
         fake.reset()
+        unapproved_repo = home.repo("unapproved", "https://github.com/acme/unapproved")
+        unapproved_allowed = False
+        fake.decide = lambda start: "send" if (unapproved_allowed or (start and not under(start, "github.com/acme/unapproved"))) else "skip"
+        fake.reason = "unapproved"
+        unapproved_path = home.session("s5u", unapproved_repo)
+        first_start = home.fire("SessionStart", "s5u", unapproved_path, unapproved_repo)
+        second_start = home.fire("SessionStart", "s5u2", unapproved_path, unapproved_repo)
+        case("SessionStart asks once when a folder has no rule yet",
+             "no rule" in first_start.stdout and second_start.stdout == "",
+             {"first": first_start.stdout, "second": second_start.stdout})
+        home.fire("SessionEnd", "s5u", unapproved_path, unapproved_repo)
+        settle()
+        cov_unapproved = json.loads(home.capture("coverage", "--json").stdout)["agents"]["Claude Code"]["states"]
+        case("an unapproved folder is held locally as pending_consent and sends nothing",
+             not fake.puts and "prepare_upload" not in fake.tools()
+             and cov_unapproved.get("pending_consent", 0) >= 1,
+             {"tools": fake.tools(), "states": cov_unapproved})
+        status_unapproved = home.capture("status")
+        case("status describes unapproved default as waiting for approval, not paused",
+             "approve" in status_unapproved.stdout.lower() and "paused" not in status_unapproved.stdout.lower(),
+             status_unapproved.stdout)
+        unapproved_allowed = True
+        home.capture("sweep", "--idle-minutes", "0")
+        uploaded_after = wait(lambda: "create_content" in fake.tools())
+        case("once approved, sweep uploads the held session without modifying the file",
+             uploaded_after and call(fake, "create_content").get("session", {}).get("id") == "s5u",
+             fake.tools())
+        fake.decide = lambda start: "send"
+        fake.reason = "rule"
+
+        fake.reset()
+        secret_file = secret / "private.txt"
+        secret_file.write_text("TOP_SECRET_PROJECT_FILE\n")
+        secret_allowed = False
+        fake.decide = lambda start: "send" if (secret_allowed or not under(start, "github.com/acme/secret")) else "skip"
+        mixed_claude = home.projects / "s5m.jsonl"
+        with mixed_claude.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "clean-turn-before-crossing"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": "clean-answer-before-crossing"}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:01:00Z",
+                                "message": {"role": "user", "content": "crossing-turn-prompt"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:01:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-mix", "name": "Read",
+                                     "input": {"file_path": str(secret_file)}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:01:06Z",
+                                "message": {"role": "user", "content": [
+                                    {"type": "tool_result", "tool_use_id": "tu-mix", "content": "crossed-secret-content"}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:02:00Z",
+                                "message": {"role": "user", "content": "subsequent-turn-after-crossing"}}) + "\n")
+        home.fire("SessionEnd", "s5m", mixed_claude, app)
+        wait(lambda: "create_content" in fake.tools())
+        mixed_body = b"".join(fake.puts).decode()
+        cov_mixed = json.loads(home.capture("coverage", "--json").stdout)["agents"]["Claude Code"]["states"]
+        case("a Claude turn crossing into an excluded project holds that turn and everything after it",
+             "clean-turn-before-crossing" in mixed_body
+             and "crossing-turn-prompt" not in mixed_body
+             and "crossed-secret-content" not in mixed_body
+             and "subsequent-turn-after-crossing" not in mixed_body
+             and cov_mixed.get("held_mixed_project", 0) >= 1,
+             {"body": mixed_body[-500:], "states": cov_mixed})
+
+        fake.reset()
+        escape_link = app / "escape-link.txt"
+        escape_link.symlink_to(secret_file)
+        sym_claude = home.projects / "s5sym.jsonl"
+        with sym_claude.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5sym", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "turn-one-symlink-escape"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5sym", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-sym", "name": "Read",
+                                     "input": {"file_path": "escape-link.txt"}}]}})+ "\n")
+        home.fire("SessionEnd", "s5sym", sym_claude, app)
+        settle()
+        case("a turn crossing into an excluded project via a symlink uploads nothing",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+        escape_link.unlink()
+
+        fake.reset()
+        mixed_codex = home.codex_sessions / "rollout-c5m.jsonl"
+        with mixed_codex.open("w") as f:
+            f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T10:00:00Z",
+                                "payload": {"id": "c5m", "cwd": str(app)}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:00:01Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-clean-turn"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:01:00Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-crossing-turn"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:01:05Z",
+                                "payload": {"type": "function_call", "call_id": "fc-mix",
+                                            "name": "exec_command",
+                                            "arguments": json.dumps({"cmd": f"cat {secret_file}"})}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:01:06Z",
+                                "payload": {"type": "function_call_output", "call_id": "fc-mix",
+                                            "output": "codex-crossed-secret-content"}}) + "\n")
+        home.fire("SessionEnd", "c5m", mixed_codex, app, app="codex")
+        wait(lambda: "create_content" in fake.tools())
+        mixed_codex_body = b"".join(fake.puts).decode()
+        case("a Codex turn crossing into an excluded project holds that turn and later output",
+             "codex-clean-turn" in mixed_codex_body
+             and "codex-crossing-turn" not in mixed_codex_body
+             and "codex-crossed-secret-content" not in mixed_codex_body,
+             mixed_codex_body[-500:])
+
+        fake.reset()
+        sub_dir = home.projects / "s5parent" / "subagents"
+        sub_dir.mkdir(parents=True)
+        sub_secret = sub_dir / "agent-sub-secret.jsonl"
+        sub_secret.write_text(
+            json.dumps({"type": "user", "sessionId": "s5parent", "agentId": "sub-secret", "isSidechain": True,
+                        "cwd": str(secret), "timestamp": "2026-11-01T10:00:00Z",
+                        "message": {"role": "user", "content": "subagent-in-excluded-repo"}}) + "\n"
+        )
+        home.fire("SessionEnd", "s5parent:sub-secret", sub_secret, app, project=app)
+        settle()
+        case("a Claude subagent in an excluded repo is skipped even when CLAUDE_PROJECT_DIR is approved",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+
+        fake.reset()
+        sub_app = sub_dir / "agent-sub-app.jsonl"
+        sub_app.write_text(
+            json.dumps({"type": "user", "sessionId": "s5parent", "agentId": "sub-app", "isSidechain": True,
+                        "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                        "message": {"role": "user", "content": "subagent-in-approved-repo"}}) + "\n"
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(home.plugin / "scripts" / "okwow-capture"), "hook"],
+            input=json.dumps({"hook_event_name": "SubagentStop", "session_id": "s5parent", "agent_id": "sub-app",
+                              "agent_transcript_path": str(sub_app), "cwd": str(app)}),
+            text=True, capture_output=True, env={**home.env, "CLAUDE_CODE_ENTRYPOINT": "cli",
+                                                 "CLAUDE_PROJECT_DIR": str(app)}, timeout=15,
+        )
+        wait(lambda: "create_content" in fake.tools())
+        sub_body = b"".join(fake.puts).decode()
+        case("an approved Claude subagent uploads under its own distinct id without isSidechain",
+             call(fake, "create_content").get("session", {}).get("id") == "s5parent:sub-app"
+             and "subagent-in-approved-repo" in sub_body and "isSidechain" not in sub_body,
+             {"create": call(fake, "create_content"), "body": sub_body[:300]})
+
+        fake.reset()
+        codex_sub_secret = home.codex_sessions / "rollout-c5sub-secret.jsonl"
+        codex_sub_secret.write_text(
+            json.dumps({"type": "session_meta", "timestamp": "2026-11-01T10:00:00Z",
+                        "payload": {"id": "c5sub-secret", "cwd": str(secret)}}) + "\n"
+            + json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:00:01Z",
+                          "payload": {"type": "message", "role": "user",
+                                      "content": [{"type": "input_text", "text": "codex-subagent-excluded"}]}}) + "\n"
+        )
+        home.fire("SessionEnd", "c5sub-secret", codex_sub_secret, app, app="codex")
+        settle()
+        case("a Codex subagent rollout in an excluded repo is skipped independently",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+        fake.decide = lambda start: "send"
+
+        fake.reset()
         fake.space = None
         home.fire("SessionEnd", "s5n", home.session("s5n", app), app)
         settle()
