@@ -902,8 +902,9 @@ def main() -> int:
         fake.decide = lambda start: "send" if (unapproved_allowed or (start and not under(start, "github.com/acme/unapproved"))) else "skip"
         fake.reason = "unapproved"
         unapproved_path = home.session("s5u", unapproved_repo)
+        unapproved_path2 = home.session("s5u2", unapproved_repo)
         first_start = home.fire("SessionStart", "s5u", unapproved_path, unapproved_repo)
-        second_start = home.fire("SessionStart", "s5u2", unapproved_path, unapproved_repo)
+        second_start = home.fire("SessionStart", "s5u2", unapproved_path2, unapproved_repo)
         case("SessionStart asks once when a folder has no rule yet",
              "no rule" in first_start.stdout and second_start.stdout == "",
              {"first": first_start.stdout, "second": second_start.stdout})
