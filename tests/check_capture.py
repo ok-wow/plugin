@@ -963,6 +963,43 @@ def main() -> int:
              {"body": mixed_body[-500:], "states": cov_mixed})
 
         fake.reset()
+        home.capture("sweep", "--idle-minutes", "0")
+        case("a held mixed-project session is not re-uploaded on sweep while the offending project is still excluded",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+
+        fake.reset()
+        notes_dir = home.dir / "notes"
+        notes_dir.mkdir(exist_ok=True)
+        note_file = notes_dir / "todo.txt"
+        note_file.write_text("buy milk\n")
+        dot_dir = home.dir / ".cargo"
+        dot_dir.mkdir(exist_ok=True)
+        dot_file = dot_dir / "config.toml"
+        dot_file.write_text("[net]\n")
+        fake.reason = "unapproved"
+        fake.decide = lambda start: "send" if (start and under(start, "github.com/acme/app")) else "skip"
+        non_repo_session = home.projects / "s5nonrepo.jsonl"
+        with non_repo_session.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5nonrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "read-non-repo-and-dotdir"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5nonrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-nr", "name": "Read",
+                                     "input": {"file_path": str(note_file)}},
+                                    {"type": "tool_use", "id": "tu-dot", "name": "Read",
+                                     "input": {"file_path": str(dot_file)}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5nonrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:10Z",
+                                "message": {"role": "user", "content": "after-non-repo-read"}}) + "\n")
+        home.fire("SessionEnd", "s5nonrepo", non_repo_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        non_repo_body = b"".join(fake.puts).decode()
+        case("reading a non-repo folder or dot-directory under home does not cut the session",
+             "read-non-repo-and-dotdir" in non_repo_body and "after-non-repo-read" in non_repo_body,
+             non_repo_body[-400:])
+        fake.reason = "rule"
+        fake.decide = lambda start: "send" if (secret_allowed or not under(start, "github.com/acme/secret")) else "skip"
+
+        fake.reset()
         escape_link = app / "escape-link.txt"
         escape_link.symlink_to(secret_file)
         sym_claude = home.projects / "s5sym.jsonl"
@@ -1027,8 +1064,9 @@ def main() -> int:
                         "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
                         "message": {"role": "user", "content": "subagent-in-approved-repo"}}) + "\n"
         )
+        sub_cmd = home.hooks["SubagentStop"][0]["hooks"][0]["command"]
         subprocess.run(
-            [sys.executable, "-I", str(home.plugin / "scripts" / "okwow-capture"), "hook"],
+            ["/bin/sh", "-c", sub_cmd],
             input=json.dumps({"hook_event_name": "SubagentStop", "session_id": "s5parent", "agent_id": "sub-app",
                               "agent_transcript_path": str(sub_app), "cwd": str(app)}),
             text=True, capture_output=True, env={**home.env, "CLAUDE_CODE_ENTRYPOINT": "cli",

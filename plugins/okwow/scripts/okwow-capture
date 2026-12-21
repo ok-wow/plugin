@@ -929,8 +929,10 @@ def pause_flags(
 ABS_PATH = re.compile(r"(?:^|[\s'\"=:,(])((?:/|~/)[A-Za-z0-9._+@/-]+)")
 PATH_KEYS = {"file_path", "path", "notebook_path", "workdir", "cwd", "dir", "directory", "root", "target"}
 CMD_KEYS = {"command", "cmd"}
-SYSTEM_ROOTS = ("/dev", "/usr", "/bin", "/sbin", "/System", "/Library", "/etc", "/proc", "/sys")
+SYSTEM_ROOTS = ("/dev", "/usr", "/bin", "/sbin", "/opt", "/nix", "/Applications",
+                "/System", "/Library", "/etc", "/proc", "/sys")
 TEMP_ROOTS = ("/tmp", "/private/tmp", "/var", "/private/var")
+CONSENT_CACHE_SECONDS = 86400
 
 
 def _extract_input_paths(value: Any, base_dir: str) -> Iterator[str]:
@@ -1006,6 +1008,11 @@ def is_ignored_dir(folder: str, scope_root: Path) -> bool:
             ignored.append(Path(os.path.realpath(extra)))
     if any(path == root or path.is_relative_to(root) for root in ignored):
         return True
+    home_real = Path(os.path.realpath(Path.home()))
+    if path.is_relative_to(home_real):
+        rel = path.relative_to(home_real)
+        if rel.parts and rel.parts[0].startswith("."):
+            return True
     temp_roots = [Path(r) for r in TEMP_ROOTS]
     if any(path == root or path.is_relative_to(root) for root in temp_roots):
         if path.parent == scope_root.parent or bool(git(folder, "rev-parse", "--show-toplevel")):
@@ -1045,7 +1052,7 @@ def mixed_project_cutoff(
     entries: list[dict[str, Any]],
     start: dict[str, str],
     policy_check: Callable[[dict[str, str]], bool],
-) -> Optional[int]:
+) -> tuple[Optional[int], Optional[dict[str, str]]]:
     scope_root = Path(os.path.realpath(start.get("repository_root") or start["folder"]))
     last_turn = 0
     for idx, entry in enumerate(entries):
@@ -1060,8 +1067,8 @@ def mixed_project_cutoff(
             except (CaptureError, OSError):
                 continue
             if not policy_check(other):
-                return last_turn
-    return None
+                return last_turn, other
+    return None, None
 
 
 class Session:
@@ -1085,6 +1092,7 @@ class Session:
         self.is_subagent = app.name == "claude" and path.parent.name == "subagents"
         self._subagent_stem = path.stem
         self.held_mixed_project = False
+        self.held_start: Optional[dict[str, str]] = None
         self._secret_calls: set[str] = set()
         self._paused_calls: set[str] = set()
         entries = []
@@ -1099,9 +1107,10 @@ class Session:
                     entries.append(entry)
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         if start and policy_check and entries:
-            cutoff = mixed_project_cutoff(app.name, entries, start, policy_check)
+            cutoff, offending = mixed_project_cutoff(app.name, entries, start, policy_check)
             if cutoff is not None:
                 self.held_mixed_project = True
+                self.held_start = offending
                 entries = entries[:cutoff]
                 flags = flags[:cutoff]
         for entry, paused in zip(entries, flags):
@@ -1443,7 +1452,7 @@ def upload(
     if settings.get("action") != "send":
         log(f"skip {key}: {SKIP_REASONS.get(settings.get('reason'), SKIP_REASONS[None]).format(start['folder'])}")
         mark(key, app, path, start=start, skipped="skip", skip_reason=settings.get("reason") or "rule",
-             held_reason=None, eligible_at=None)
+             held_reason=None, held_start=None, eligible_at=None)
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
@@ -1452,14 +1461,18 @@ def upload(
     def check_external(other: dict[str, str]) -> bool:
         cache_key = other.get("repository") or other.get("repository_root") or other["folder"]
         if cache_key not in policy_cache:
-            policy_cache[cache_key] = mcp.call("get_session_capture", {"start": other}).get("action") == "send"
+            reply = mcp.call("get_session_capture", {"start": other})
+            if other.get("repository_root"):
+                policy_cache[cache_key] = reply.get("action") == "send"
+            else:
+                policy_cache[cache_key] = not (reply.get("action") == "skip" and reply.get("reason") == "rule")
         return policy_cache[cache_key]
 
     session = Session(app, path, read_pauses(settings), start=start, policy_check=check_external)
     if session.held_mixed_project and not session.first_prompt:
         log(f"skip {key}: {SKIP_REASONS['mixed_project'].format(start['folder'])}")
         mark(key, app, path, start=start, skipped="skip", skip_reason="mixed_project",
-             held_reason="mixed_project", eligible_at=None)
+             held_reason="mixed_project", held_start=session.held_start, eligible_at=None)
         return None
     if not session.id:
         raise CaptureError(f"{path} has no session id")
@@ -1486,7 +1499,7 @@ def upload(
     }
     held = "mixed_project" if session.held_mixed_project else None
     mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None,
-         held_reason=held, eligible_at=None, receipt=evidence)
+         held_reason=held, held_start=session.held_start if held else None, eligible_at=None, receipt=evidence)
     note_text = " (held turns after excluded project)" if held else (" (nothing new)" if receipt.get("duplicate") else "")
     log(f"uploaded {key} as {receipt.get('id')}{note_text}")
     return receipt
@@ -1532,6 +1545,7 @@ def sweep(idle_minutes: Optional[float] = None, only: Optional[str] = None) -> N
 def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
     still_unapproved: set[str] = set()
+    held_checked: dict[tuple[str, str], bool] = {}
     for key, record in list(state()["sessions"].items()):
         if only and key != only:
             continue
@@ -1541,13 +1555,33 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
         except OSError:
             continue
         app = APPS.get(record.get("harness", ""))
-        recheck = record.get("skip_reason") == "unapproved" or record.get("held_reason") == "mixed_project"
-        if app is None or time.time() - modified < idle or (handled(record, modified) and not recheck):
+        is_unapproved = record.get("skip_reason") == "unapproved"
+        is_mixed = record.get("held_reason") == "mixed_project"
+        if app is None or time.time() - modified < idle:
+            continue
+        if handled(record, modified) and not (is_unapproved or is_mixed):
             continue
         start = record.get("start")
         start_key = json.dumps(start, sort_keys=True) if start else ""
-        if record.get("skip_reason") == "unapproved" and start_key and start_key in still_unapproved:
+        if is_unapproved and start_key and start_key in still_unapproved:
             continue
+        if is_mixed and handled(record, modified):
+            offending = record.get("held_start")
+            if not offending:
+                continue
+            check_key = (app.name, json.dumps(offending, sort_keys=True))
+            if check_key not in held_checked:
+                try:
+                    reply = MCP(server(), app.name).call("get_session_capture", {"start": offending})
+                    held_checked[check_key] = (
+                        reply.get("action") == "send" if offending.get("repository_root")
+                        else not (reply.get("action") == "skip" and reply.get("reason") == "rule")
+                    )
+                except Exception as error:  # noqa: BLE001
+                    log(f"error {key}: {error}")
+                    continue
+            if not held_checked[check_key]:
+                continue
         try:
             upload(app, path, start, key)
         except Exception as error:  # noqa: BLE001
@@ -1761,20 +1795,25 @@ def consent_block(app: App, start: Optional[dict[str, str]]) -> str:
         return ""
     place = start.get("repository") or start["folder"]
     asked = read_json(CONSENT_ASKED_FILE, {}, private=True)
-    if place in asked:
+    cached = asked.get(place)
+    if isinstance(cached, (int, float)):
         return ""
+    if isinstance(cached, dict):
+        if cached.get("reason") == "unapproved":
+            return ""
+        if time.time() - float(cached.get("at") or 0) < CONSENT_CACHE_SECONDS:
+            return ""
     try:
         settings = MCP(server(), app.name, timeout=FIRST_INDEX_TIMEOUT).call("get_session_capture", {"start": start})
     except Exception as error:  # noqa: BLE001
         log(f"consent ({app.name}): {error}")
         return ""
-    if settings.get("action") == "skip" and settings.get("reason") == "unapproved":
-        with locked():
-            asked = read_json(CONSENT_ASKED_FILE, {}, private=True)
-            asked[place] = time.time()
-            write_json(CONSENT_ASKED_FILE, asked, private=True)
-        return CONSENT_PROMPT
-    return ""
+    reason = settings.get("reason") if settings.get("action") == "skip" else "send"
+    with locked():
+        asked = read_json(CONSENT_ASKED_FILE, {}, private=True)
+        asked[place] = {"at": time.time(), "reason": reason}
+        write_json(CONSENT_ASKED_FILE, asked, private=True)
+    return CONSENT_PROMPT if reason == "unapproved" else ""
 
 
 # TODO: add a check_capture case that a hook whose work raises still exits 0 and prints
