@@ -24,6 +24,12 @@ below.
 `python3 "$CAPTURE" status` says which apps are connected, where sessions go
 when no rule matches, and how many were saved.
 
+## Coverage
+
+`python3 "$CAPTURE" coverage [--days N] [--json]` counts this machine's session
+files against okWOW's receipts offline and prints counts and latency only,
+never paths, ids or content.
+
 ## Connect
 
 Each app connects to okWOW once, under its own name; that connection serves

@@ -54,12 +54,17 @@ def main() -> int:
         record(claude("skipped-before-reasons"), start=start, skipped="skip")
         record(claude("unknown-start"))
         record(claude("tried-and-failed"), start=start, eligible_at=NOW - HOUR)
+        record(claude("retried-after-skip"), start=start, skipped="skip", skip_reason="rule", eligible_at=NOW - HOUR)
         record(claude("handled-without-receipt"), start=start, handled_at=NOW + HOUR)
         record(claude("sent-before-receipts"), start=start, chat="chat:4", handled_at=NOW)
+        malformed = projects / "malformed.jsonl"
+        malformed.write_text(json.dumps({"type": "user", "sessionId": "bad", "message": "not-a-dict"}) + "\n")
+        os.utime(malformed, (NOW - 2 * HOUR, NOW - 2 * HOUR))
         claude("no-prompt", prompt=False)
         claude("copy-of-missed-hook", session_id="missed-hook")
         claude("last-month", age=30 * 24 * HOUR)
-        records["claude:deleted"] = {"harness": "claude", "path": str(projects / "deleted.jsonl"), "start": start}
+        records["claude:deleted"] = {"harness": "claude", "path": str(projects / "deleted.jsonl"), "start": start, "seen_at": NOW - HOUR}
+        records["claude:deleted-old"] = {"harness": "claude", "path": str(projects / "deleted-old.jsonl"), "start": start, "seen_at": NOW - 30 * 24 * HOUR}
         rollout = codex / "rollout-2026-11-01T10-00-00-c1.jsonl"
         rollout.write_text(
             json.dumps({"type": "session_meta", "payload": {"id": "c1", "cwd": "/repo"}}) + "\n"
@@ -82,14 +87,15 @@ def main() -> int:
         claude_report, codex_report = report["Claude Code"], report["Codex"]
         expected_states = {
             "complete": 1, "late": 1, "late_pending": 1, "unseen": 2, "excluded_paused": 1,
-            "excluded_unrecorded": 1, "unknown_scope": 1, "stalled": 1, "overdue": 1, "legacy": 1,
+            "excluded_unrecorded": 1, "unknown_scope": 1, "stalled": 2, "overdue": 1, "legacy": 1,
+            "unreadable": 1,
         }
         checks = [
             ("each Claude Code session lands in the state its evidence supports",
              claude_report["states"] == expected_states, claude_report["states"]),
             ("a file with no prompt from the user is not counted as eligible",
-             (claude_report["eligible"], claude_report["ineligible"]) == (11, 1), claude_report),
-            ("a file last written before the window is left out", claude_report["files"] == 12, claude_report),
+             (claude_report["eligible"], claude_report["ineligible"]) == (13, 1), claude_report),
+            ("a file last written before the window is left out", claude_report["files"] == 14, claude_report),
             ("a session found in two files is counted as a duplicate", claude_report["duplicate_ids"] == 1, claude_report),
             ("a record whose file is gone is counted", claude_report["records_without_file"] == 1, claude_report),
             ("receipts give bytes, duplicates and latency",
