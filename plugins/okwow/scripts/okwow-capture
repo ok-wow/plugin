@@ -1220,7 +1220,7 @@ def mark(key: str, app: App, path: Path, **fields: Any) -> None:
 def note(key: str, app: App, path: Path, **fields: Any) -> None:
     with locked():
         current = state()
-        record = current["sessions"].setdefault(key, {"harness": app.name, "path": str(path)})
+        record = current["sessions"].setdefault(key, {"harness": app.name, "path": str(path), "seen_at": time.time()})
         record.update(fields)
         write_json(STATE_FILE, current)
 
@@ -1276,6 +1276,7 @@ def upload(
         raise CaptureError(f"{path} has no session id")
     if not session.first_prompt:
         log(f"skip {key}: no prompt from you yet")
+        note(key, app, path, eligible_at=None)
         return None
     payload = session.payload()
     if len(payload) > MAX_UPLOAD_BYTES:
@@ -1806,6 +1807,8 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
         if receipt.get("source_bytes", 0) >= size:
             return "complete"
         return "late_pending" if now - modified < idle else "late"
+    if record.get("eligible_at"):
+        return "stalled"
     if record.get("skipped"):
         return f"excluded_{record.get('skip_reason')}" if record.get("skip_reason") in ("paused", "rule", "default") \
             else "excluded_unrecorded"
@@ -1813,8 +1816,6 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
         return "legacy"
     if not record.get("start"):
         return "unknown_scope"
-    if record.get("eligible_at"):
-        return "stalled"
     return "pending" if now - modified < idle else "overdue"
 
 
@@ -1846,7 +1847,7 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
                     if info.st_size > MAX_SESSION_BYTES:
                         raise CaptureError("too large")
                     session = Session(app, Path(real), keep_lines=False)
-                except (CaptureError, OSError):
+                except Exception:  # noqa: BLE001
                     counts["unreadable"] += 1
                     counts["eligible"] += 1
                     continue
@@ -1860,7 +1861,11 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
             r["receipt"] for r in state()["sessions"].values()
             if r.get("harness") == app.name and isinstance(r.get("receipt"), dict) and r["receipt"].get("at", 0) >= since
         ]
-        missing = sum(1 for real, r in records.items() if r.get("harness") == app.name and not os.path.exists(real))
+        missing = sum(
+            1 for real, r in records.items()
+            if r.get("harness") == app.name and not os.path.exists(real)
+            and max(r.get("seen_at", 0), r.get("handled_at", 0)) >= since
+        )
         report["agents"][app.agent] = {
             "files": counts.pop("files", 0),
             "ineligible": counts.pop("ineligible", 0),
