@@ -130,9 +130,13 @@ sessions going to okWOW?" for the current state.
 - **Explicit folder approval and project boundaries.** A session is sent only
   when a rule covers its folder or repository; unapproved folders are held
   locally (and asked about once on session start) until you approve or dismiss
-  them. If a turn crosses into an excluded or unapproved project (including via
-  a symlink), that turn and everything after it are held locally. Subagents are
-  checked independently of their parent session.
+  them. If a turn crosses into another git repository that is excluded or
+  unapproved, or into a folder an explicit rule skips (including via a
+  symlink), that turn and everything after it are held locally. OS directories
+  (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
+  `/sys`), temp folders without a git repo, and non-repo dot-directories under
+  `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored.
+  Subagents are checked independently of their parent session.
 - **Check what was saved.** `coverage` counts this machine's session files
   from the last 7 days against okWOW's receipts: complete, written to after
   sending, waiting, held for approval or project boundaries, skipped and why,
