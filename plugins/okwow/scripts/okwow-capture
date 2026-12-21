@@ -929,8 +929,8 @@ def pause_flags(
 ABS_PATH = re.compile(r"(?:^|[\s'\"=:,(])((?:/|~/)[A-Za-z0-9._+@/-]+)")
 PATH_KEYS = {"file_path", "path", "notebook_path", "workdir", "cwd", "dir", "directory", "root", "target"}
 CMD_KEYS = {"command", "cmd"}
-SYSTEM_ROOTS = ("/dev", "/usr", "/bin", "/sbin", "/opt", "/nix", "/Applications",
-                "/System", "/Library", "/etc", "/proc", "/sys")
+SYSTEM_ROOTS = ("/dev", "/usr", "/bin", "/sbin", "/System", "/Library", "/etc", "/proc", "/sys")
+NON_REPO_ROOTS = ("/opt", "/nix", "/Applications")
 TEMP_ROOTS = ("/tmp", "/private/tmp", "/var", "/private/var")
 CONSENT_CACHE_SECONDS = 86400
 
@@ -1009,16 +1009,26 @@ def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     if any(path == root or path.is_relative_to(root) for root in ignored):
         return True
     home_real = Path(os.path.realpath(Path.home()))
-    if path.is_relative_to(home_real):
-        rel = path.relative_to(home_real)
-        if rel.parts and rel.parts[0].startswith("."):
-            return True
+    in_home_dot = (
+        path.is_relative_to(home_real)
+        and bool(path.relative_to(home_real).parts)
+        and path.relative_to(home_real).parts[0].startswith(".")
+    )
+    in_non_repo_root = any(path == root or path.is_relative_to(root) for root in (Path(r) for r in NON_REPO_ROOTS))
+    if in_home_dot or in_non_repo_root:
+        return not bool(git(folder, "rev-parse", "--show-toplevel"))
     temp_roots = [Path(r) for r in TEMP_ROOTS]
     if any(path == root or path.is_relative_to(root) for root in temp_roots):
         if path.parent == scope_root.parent or bool(git(folder, "rev-parse", "--show-toplevel")):
             return False
         return True
     return False
+
+
+def external_allowed(other: dict[str, str], reply: dict[str, Any]) -> bool:
+    if other.get("repository_root"):
+        return reply.get("action") == "send"
+    return not (reply.get("action") == "skip" and reply.get("reason") == "rule")
 
 
 def is_user_turn(agent: str, entry: dict[str, Any]) -> bool:
@@ -1462,10 +1472,7 @@ def upload(
         cache_key = other.get("repository") or other.get("repository_root") or other["folder"]
         if cache_key not in policy_cache:
             reply = mcp.call("get_session_capture", {"start": other})
-            if other.get("repository_root"):
-                policy_cache[cache_key] = reply.get("action") == "send"
-            else:
-                policy_cache[cache_key] = not (reply.get("action") == "skip" and reply.get("reason") == "rule")
+            policy_cache[cache_key] = external_allowed(other, reply)
         return policy_cache[cache_key]
 
     session = Session(app, path, read_pauses(settings), start=start, policy_check=check_external)
@@ -1573,10 +1580,7 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
             if check_key not in held_checked:
                 try:
                     reply = MCP(server(), app.name).call("get_session_capture", {"start": offending})
-                    held_checked[check_key] = (
-                        reply.get("action") == "send" if offending.get("repository_root")
-                        else not (reply.get("action") == "skip" and reply.get("reason") == "rule")
-                    )
+                    held_checked[check_key] = external_allowed(offending, reply)
                 except Exception as error:  # noqa: BLE001
                     log(f"error {key}: {error}")
                     continue

@@ -996,7 +996,33 @@ def main() -> int:
         case("reading a non-repo folder or dot-directory under home does not cut the session",
              "read-non-repo-and-dotdir" in non_repo_body and "after-non-repo-read" in non_repo_body,
              non_repo_body[-400:])
+
+        fake.reset()
+        dotfiles = home.dir / ".dotfiles"
+        dotfiles.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(dotfiles)], check=True)
+        subprocess.run(["git", "-C", str(dotfiles), "remote", "add", "origin", "https://github.com/acme/dotfiles"],
+                       check=True)
+        dot_secret = dotfiles / "rc"
+        dot_secret.write_text("export FOO=bar\n")
         fake.reason = "rule"
+        fake.decide = lambda start: "send" if (start and not under(start, "github.com/acme/dotfiles")) else "skip"
+        dot_repo_session = home.projects / "s5dotrepo.jsonl"
+        with dot_repo_session.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5dotrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "clean-before-dotfiles"}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5dotrepo", "cwd": str(app), "timestamp": "2026-11-01T10:01:00Z",
+                                "message": {"role": "user", "content": "read-excluded-dotfiles-repo"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5dotrepo", "cwd": str(app), "timestamp": "2026-11-01T10:01:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-dotrepo", "name": "Read",
+                                     "input": {"file_path": str(dot_secret)}}]}}) + "\n")
+        home.fire("SessionEnd", "s5dotrepo", dot_repo_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        dot_repo_body = b"".join(fake.puts).decode()
+        case("an excluded git repo under a home dot-directory still triggers the mixed-project cutoff",
+             "clean-before-dotfiles" in dot_repo_body and "read-excluded-dotfiles-repo" not in dot_repo_body,
+             dot_repo_body[-400:])
         fake.decide = lambda start: "send" if (secret_allowed or not under(start, "github.com/acme/secret")) else "skip"
 
         fake.reset()
