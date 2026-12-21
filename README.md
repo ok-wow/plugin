@@ -123,6 +123,13 @@ sessions going to okWOW?" for the current state.
   System prompts and encrypted reasoning are never sent. Run
   `upload <session file> --dry-run` to inspect the locally redacted session
   offline (it does not fetch server pause windows).
+- **Paused means never sent.** okWOW keeps every time you paused capture.
+  Lines a session wrote while capture was paused are left out of every later
+  upload, and okWOW drops them again on import.
+- **Check what was saved.** `coverage` counts this machine's session files
+  from the last 7 days against okWOW's receipts: complete, written to after
+  sending, waiting, skipped and why, and unknown. It works offline and prints
+  counts only, never paths, ids or content.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
