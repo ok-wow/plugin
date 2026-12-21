@@ -65,7 +65,7 @@ To stop one app on this computer only, run its `login` command with
 ## Upload one session now
 
 `python3 "$CAPTURE" upload <session file>`, where the session file is the one
-your app keeps for the session. Add `--dry-run` to show the user exactly what
-would be sent.
+your app keeps for the session. Add `--dry-run` to inspect the locally redacted
+session offline (server pause windows are applied only during upload).
 
 If capture seems to fail, its log is `~/.local/state/okwow/capture.log`.

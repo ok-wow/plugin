@@ -842,6 +842,16 @@ def main() -> int:
                 if text == "during-the-pause":
                     f.write(json.dumps({"type": "custom-title", "customTitle": "title-during-the-pause",
                                         "sessionId": "s5p"}) + "\n")
+                    f.write(json.dumps({"type": "assistant", "sessionId": "s5p", "cwd": str(app),
+                                        "timestamp": "2026-11-01T11:59:59Z",
+                                        "message": {"role": "assistant", "content": [
+                                            {"type": "tool_use", "id": "tu-pause-env", "name": "Read",
+                                             "input": {"file_path": "/app/.env"}}]}})+ "\n")
+                    f.write(json.dumps({"type": "user", "sessionId": "s5p", "cwd": str(app),
+                                        "timestamp": "2026-11-01T12:00:01Z",
+                                        "message": {"role": "user", "content": [
+                                            {"type": "tool_result", "tool_use_id": "tu-pause-env",
+                                             "content": "PLAIN_ENV_VALUE=never-upload-from-paused-call"}]}}) + "\n")
         home.fire("SessionEnd", "s5p", paused, app)
         wait(lambda: "create_content" in fake.tools())
         body = b"".join(fake.puts).decode()
@@ -849,6 +859,36 @@ def main() -> int:
         case("a session resumed after a pause sends what came before and after it, and nothing written inside it",
              "before-the-pause" in body and "after-the-pause" in body and "during-the-pause" not in sent,
              body[-600:])
+        case("a tool result arriving after a pause for a call started during the pause is dropped",
+             "never-upload-from-paused-call" not in sent, body[-600:])
+
+        fake.reset()
+        codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
+        with codex_paused.open("w") as f:
+            f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T11:05:00Z",
+                                "payload": {"id": "c5p", "cwd": str(app)}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:05:01Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-during-pause"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:59:59Z",
+                                "payload": {"type": "function_call", "call_id": "fc-pause-env",
+                                            "name": "exec_command", "arguments": json.dumps({"cmd": "cat .env"})}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:01Z",
+                                "payload": {"type": "function_call_output", "call_id": "fc-pause-env",
+                                            "output": "CODEX_ENV_VALUE=never-upload-codex-paused-call"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:05Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-after-pause"}]}}) + "\n")
+        home.fire("SessionEnd", "c5p", codex_paused, app, app="codex")
+        wait(lambda: "create_content" in fake.tools())
+        codex_body = b"".join(fake.puts).decode()
+        codex_sent = json.dumps([c["arguments"] for c in fake.calls]) + codex_body
+        case("a Codex session started during a pause still uploads post-pause turns and drops paused call outputs",
+             call(fake, "create_content").get("session", {}).get("id") == "c5p"
+             and "codex-after-pause" in codex_body
+             and "codex-during-pause" not in codex_sent
+             and "never-upload-codex-paused-call" not in codex_sent,
+             codex_body[-600:])
         fake.pauses = []
 
         fake.reset()
