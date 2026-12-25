@@ -228,10 +228,18 @@ approve access.
 | `prepare_upload` | Read and write | Starts a file upload |
 | `create_memory`, `create_content`, `create_task` | Read and write | Saves knowledge, content and tasks |
 | `update_memory`, `update_content`, `update_task` | Read and write | Changes existing items within your permissions |
+| `start_task`, `complete_task` | Read and write | Claims a task before working on it; closes it with a report |
+| `create_share_link` | Read and write | Makes a public link to one artifact |
 | `delete_content` | Read and write | Deletes one item for every member of its place |
 
 Tools from okWOW plugins you gave this agent access to (email, chat, calendar,
 meetings) also appear, named `<app>_<tool>`. They act as you.
+
+A plain connection lists the everyday tools: knowledge, tasks, the graph and
+your plugins. The space, invite and session-capture tools are listed when the
+server URL asks for them, as this plugin does: add `?toolsets=all`, or name
+sets such as `?toolsets=knowledge,tasks,account`. `?read_only=true` lists only
+the tools that read.
 
 The server may expose additional tools. The live connection defines its current
 contract; see [MCP documentation](https://okwow.ai/docs/okwow-mcp/).
