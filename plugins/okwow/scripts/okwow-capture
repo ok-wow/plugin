@@ -998,6 +998,16 @@ def existing_dir(raw_path: str) -> Optional[str]:
     return None
 
 
+def is_soft_root(folder: str) -> bool:
+    path = Path(folder)
+    home_real = Path(os.path.realpath(Path.home()))
+    if path.is_relative_to(home_real):
+        rel = path.relative_to(home_real)
+        if rel.parts and rel.parts[0].startswith("."):
+            return True
+    return any(path == root or path.is_relative_to(root) for root in (Path(r) for r in NON_REPO_ROOTS))
+
+
 def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     path = Path(folder)
     if path == scope_root or path.is_relative_to(scope_root):
@@ -1008,14 +1018,7 @@ def is_ignored_dir(folder: str, scope_root: Path) -> bool:
             ignored.append(Path(os.path.realpath(extra)))
     if any(path == root or path.is_relative_to(root) for root in ignored):
         return True
-    home_real = Path(os.path.realpath(Path.home()))
-    in_home_dot = (
-        path.is_relative_to(home_real)
-        and bool(path.relative_to(home_real).parts)
-        and path.relative_to(home_real).parts[0].startswith(".")
-    )
-    in_non_repo_root = any(path == root or path.is_relative_to(root) for root in (Path(r) for r in NON_REPO_ROOTS))
-    if in_home_dot or in_non_repo_root:
+    if is_soft_root(folder):
         return not bool(git(folder, "rev-parse", "--show-toplevel"))
     temp_roots = [Path(r) for r in TEMP_ROOTS]
     if any(path == root or path.is_relative_to(root) for root in temp_roots):
@@ -1026,7 +1029,7 @@ def is_ignored_dir(folder: str, scope_root: Path) -> bool:
 
 
 def external_allowed(other: dict[str, str], reply: dict[str, Any]) -> bool:
-    if other.get("repository_root"):
+    if other.get("repository_root") and not is_soft_root(other["folder"]):
         return reply.get("action") == "send"
     return not (reply.get("action") == "skip" and reply.get("reason") == "rule")
 
@@ -1466,10 +1469,12 @@ def upload(
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
-    policy_cache: dict[str, bool] = {start.get("repository") or start.get("repository_root") or start["folder"]: True}
+    policy_cache: dict[tuple[str, bool], bool] = {
+        (start.get("repository") or start.get("repository_root") or start["folder"], is_soft_root(start["folder"])): True
+    }
 
     def check_external(other: dict[str, str]) -> bool:
-        cache_key = other.get("repository") or other.get("repository_root") or other["folder"]
+        cache_key = (other.get("repository") or other.get("repository_root") or other["folder"], is_soft_root(other["folder"]))
         if cache_key not in policy_cache:
             reply = mcp.call("get_session_capture", {"start": other})
             policy_cache[cache_key] = external_allowed(other, reply)

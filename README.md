@@ -135,7 +135,9 @@ sessions going to okWOW?" for the current state.
   symlink), that turn and everything after it are held locally. OS directories
   (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
   `/sys`), temp folders without a git repo, and non-repo dot-directories under
-  `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored.
+  `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git
+  clones inside those dot-directories or toolchain roots (such as Homebrew or
+  `~/.nvm`) trigger the cutoff only when skipped by an explicit rule.
   Subagents are checked independently of their parent session.
 - **Check what was saved.** `coverage` counts this machine's session files
   from the last 7 days against okWOW's receipts: complete, written to after

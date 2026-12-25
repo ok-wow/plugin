@@ -1023,6 +1023,34 @@ def main() -> int:
         case("an excluded git repo under a home dot-directory still triggers the mixed-project cutoff",
              "clean-before-dotfiles" in dot_repo_body and "read-excluded-dotfiles-repo" not in dot_repo_body,
              dot_repo_body[-400:])
+
+        fake.reset()
+        nvm_dir = home.dir / ".nvm"
+        nvm_dir.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(nvm_dir)], check=True)
+        subprocess.run(["git", "-C", str(nvm_dir), "remote", "add", "origin", "https://github.com/nvm-sh/nvm"],
+                       check=True)
+        nvm_script = nvm_dir / "nvm.sh"
+        nvm_script.write_text("# nvm\n")
+        fake.reason = "unapproved"
+        fake.decide = lambda start: "send" if (start and under(start, "github.com/acme/app")) else "skip"
+        nvm_session = home.projects / "s5nvm.jsonl"
+        with nvm_session.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5nvm", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "run-nvm-tool-clone"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5nvm", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-nvm", "name": "Bash",
+                                     "input": {"command": f"source {nvm_script} && nvm use 20"}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5nvm", "cwd": str(app), "timestamp": "2026-11-01T10:00:10Z",
+                                "message": {"role": "user", "content": "after-nvm-tool-clone"}}) + "\n")
+        home.fire("SessionEnd", "s5nvm", nvm_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        nvm_body = b"".join(fake.puts).decode()
+        case("an unapproved toolchain git clone under a home dot-directory does not cut the session",
+             "run-nvm-tool-clone" in nvm_body and "after-nvm-tool-clone" in nvm_body,
+             nvm_body[-400:])
+        fake.reason = "rule"
         fake.decide = lambda start: "send" if (secret_allowed or not under(start, "github.com/acme/secret")) else "skip"
 
         fake.reset()
