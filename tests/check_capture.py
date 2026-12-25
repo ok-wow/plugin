@@ -897,6 +897,258 @@ def main() -> int:
         fake.pauses = []
 
         fake.reset()
+        unapproved_repo = home.repo("unapproved", "https://github.com/acme/unapproved")
+        unapproved_allowed = False
+        fake.decide = lambda start: "send" if (unapproved_allowed or (start and not under(start, "github.com/acme/unapproved"))) else "skip"
+        fake.reason = "unapproved"
+        unapproved_path = home.session("s5u", unapproved_repo)
+        unapproved_path2 = home.session("s5u2", unapproved_repo)
+        first_start = home.fire("SessionStart", "s5u", unapproved_path, unapproved_repo)
+        second_start = home.fire("SessionStart", "s5u2", unapproved_path2, unapproved_repo)
+        case("SessionStart asks once when a folder has no rule yet",
+             "no rule" in first_start.stdout and second_start.stdout == "",
+             {"first": first_start.stdout, "second": second_start.stdout})
+        home.fire("SessionEnd", "s5u", unapproved_path, unapproved_repo)
+        settle()
+        cov_unapproved = json.loads(home.capture("coverage", "--json").stdout)["agents"]["Claude Code"]["states"]
+        case("an unapproved folder is held locally as pending_consent and sends nothing",
+             not fake.puts and "prepare_upload" not in fake.tools()
+             and cov_unapproved.get("pending_consent", 0) >= 1,
+             {"tools": fake.tools(), "states": cov_unapproved})
+        status_unapproved = home.capture("status")
+        case("status describes unapproved default as waiting for approval, not paused",
+             "approve" in status_unapproved.stdout.lower() and "paused" not in status_unapproved.stdout.lower(),
+             status_unapproved.stdout)
+        unapproved_allowed = True
+        home.capture("sweep", "--idle-minutes", "0")
+        uploaded_after = wait(lambda: "create_content" in fake.tools())
+        case("once approved, sweep uploads the held session without modifying the file",
+             uploaded_after and call(fake, "create_content").get("session", {}).get("id") == "s5u",
+             fake.tools())
+        fake.decide = lambda start: "send"
+        fake.reason = "rule"
+
+        fake.reset()
+        secret_file = secret / "private.txt"
+        secret_file.write_text("TOP_SECRET_PROJECT_FILE\n")
+        secret_allowed = False
+        fake.decide = lambda start: "send" if (secret_allowed or not under(start, "github.com/acme/secret")) else "skip"
+        mixed_claude = home.projects / "s5m.jsonl"
+        with mixed_claude.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "clean-turn-before-crossing"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": "clean-answer-before-crossing"}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:01:00Z",
+                                "message": {"role": "user", "content": "crossing-turn-prompt"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:01:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-mix", "name": "Read",
+                                     "input": {"file_path": str(secret_file)}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:01:06Z",
+                                "message": {"role": "user", "content": [
+                                    {"type": "tool_result", "tool_use_id": "tu-mix", "content": "crossed-secret-content"}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5m", "cwd": str(app), "timestamp": "2026-11-01T10:02:00Z",
+                                "message": {"role": "user", "content": "subsequent-turn-after-crossing"}}) + "\n")
+        home.fire("SessionEnd", "s5m", mixed_claude, app)
+        wait(lambda: "create_content" in fake.tools())
+        mixed_body = b"".join(fake.puts).decode()
+        cov_mixed = json.loads(home.capture("coverage", "--json").stdout)["agents"]["Claude Code"]["states"]
+        case("a Claude turn crossing into an excluded project holds that turn and everything after it",
+             "clean-turn-before-crossing" in mixed_body
+             and "crossing-turn-prompt" not in mixed_body
+             and "crossed-secret-content" not in mixed_body
+             and "subsequent-turn-after-crossing" not in mixed_body
+             and cov_mixed.get("held_mixed_project", 0) >= 1,
+             {"body": mixed_body[-500:], "states": cov_mixed})
+
+        fake.reset()
+        home.capture("sweep", "--idle-minutes", "0")
+        case("a held mixed-project session is not re-uploaded on sweep while the offending project is still excluded",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+
+        fake.reset()
+        notes_dir = home.dir / "notes"
+        notes_dir.mkdir(exist_ok=True)
+        note_file = notes_dir / "todo.txt"
+        note_file.write_text("buy milk\n")
+        dot_dir = home.dir / ".cargo"
+        dot_dir.mkdir(exist_ok=True)
+        dot_file = dot_dir / "config.toml"
+        dot_file.write_text("[net]\n")
+        fake.reason = "unapproved"
+        fake.decide = lambda start: "send" if (start and under(start, "github.com/acme/app")) else "skip"
+        non_repo_session = home.projects / "s5nonrepo.jsonl"
+        with non_repo_session.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5nonrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "read-non-repo-and-dotdir"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5nonrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-nr", "name": "Read",
+                                     "input": {"file_path": str(note_file)}},
+                                    {"type": "tool_use", "id": "tu-dot", "name": "Read",
+                                     "input": {"file_path": str(dot_file)}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5nonrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:10Z",
+                                "message": {"role": "user", "content": "after-non-repo-read"}}) + "\n")
+        home.fire("SessionEnd", "s5nonrepo", non_repo_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        non_repo_body = b"".join(fake.puts).decode()
+        case("reading a non-repo folder or dot-directory under home does not cut the session",
+             "read-non-repo-and-dotdir" in non_repo_body and "after-non-repo-read" in non_repo_body,
+             non_repo_body[-400:])
+
+        fake.reset()
+        dotfiles = home.dir / ".dotfiles"
+        dotfiles.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(dotfiles)], check=True)
+        subprocess.run(["git", "-C", str(dotfiles), "remote", "add", "origin", "https://github.com/acme/dotfiles"],
+                       check=True)
+        dot_secret = dotfiles / "rc"
+        dot_secret.write_text("export FOO=bar\n")
+        fake.reason = "rule"
+        fake.decide = lambda start: "send" if (start and not under(start, "github.com/acme/dotfiles")) else "skip"
+        dot_repo_session = home.projects / "s5dotrepo.jsonl"
+        with dot_repo_session.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5dotrepo", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "clean-before-dotfiles"}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5dotrepo", "cwd": str(app), "timestamp": "2026-11-01T10:01:00Z",
+                                "message": {"role": "user", "content": "read-excluded-dotfiles-repo"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5dotrepo", "cwd": str(app), "timestamp": "2026-11-01T10:01:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-dotrepo", "name": "Read",
+                                     "input": {"file_path": str(dot_secret)}}]}}) + "\n")
+        home.fire("SessionEnd", "s5dotrepo", dot_repo_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        dot_repo_body = b"".join(fake.puts).decode()
+        case("an excluded git repo under a home dot-directory still triggers the mixed-project cutoff",
+             "clean-before-dotfiles" in dot_repo_body and "read-excluded-dotfiles-repo" not in dot_repo_body,
+             dot_repo_body[-400:])
+
+        fake.reset()
+        nvm_dir = home.dir / ".nvm"
+        nvm_dir.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(nvm_dir)], check=True)
+        subprocess.run(["git", "-C", str(nvm_dir), "remote", "add", "origin", "https://github.com/nvm-sh/nvm"],
+                       check=True)
+        nvm_script = nvm_dir / "nvm.sh"
+        nvm_script.write_text("# nvm\n")
+        fake.reason = "unapproved"
+        fake.decide = lambda start: "send" if (start and under(start, "github.com/acme/app")) else "skip"
+        nvm_session = home.projects / "s5nvm.jsonl"
+        with nvm_session.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5nvm", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "run-nvm-tool-clone"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5nvm", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-nvm", "name": "Bash",
+                                     "input": {"command": f"source {nvm_script} && nvm use 20"}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "sessionId": "s5nvm", "cwd": str(app), "timestamp": "2026-11-01T10:00:10Z",
+                                "message": {"role": "user", "content": "after-nvm-tool-clone"}}) + "\n")
+        home.fire("SessionEnd", "s5nvm", nvm_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        nvm_body = b"".join(fake.puts).decode()
+        case("an unapproved toolchain git clone under a home dot-directory does not cut the session",
+             "run-nvm-tool-clone" in nvm_body and "after-nvm-tool-clone" in nvm_body,
+             nvm_body[-400:])
+        fake.reason = "rule"
+        fake.decide = lambda start: "send" if (secret_allowed or not under(start, "github.com/acme/secret")) else "skip"
+
+        fake.reset()
+        escape_link = app / "escape-link.txt"
+        escape_link.symlink_to(secret_file)
+        sym_claude = home.projects / "s5sym.jsonl"
+        with sym_claude.open("w") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5sym", "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                                "message": {"role": "user", "content": "turn-one-symlink-escape"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "s5sym", "cwd": str(app), "timestamp": "2026-11-01T10:00:05Z",
+                                "message": {"role": "assistant", "content": [
+                                    {"type": "tool_use", "id": "tu-sym", "name": "Read",
+                                     "input": {"file_path": "escape-link.txt"}}]}})+ "\n")
+        home.fire("SessionEnd", "s5sym", sym_claude, app)
+        settle()
+        case("a turn crossing into an excluded project via a symlink uploads nothing",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+        escape_link.unlink()
+
+        fake.reset()
+        mixed_codex = home.codex_sessions / "rollout-c5m.jsonl"
+        with mixed_codex.open("w") as f:
+            f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T10:00:00Z",
+                                "payload": {"id": "c5m", "cwd": str(app)}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:00:01Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-clean-turn"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:01:00Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-crossing-turn"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:01:05Z",
+                                "payload": {"type": "function_call", "call_id": "fc-mix",
+                                            "name": "exec_command",
+                                            "arguments": json.dumps({"cmd": f"cat {secret_file}"})}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:01:06Z",
+                                "payload": {"type": "function_call_output", "call_id": "fc-mix",
+                                            "output": "codex-crossed-secret-content"}}) + "\n")
+        home.fire("SessionEnd", "c5m", mixed_codex, app, app="codex")
+        wait(lambda: "create_content" in fake.tools())
+        mixed_codex_body = b"".join(fake.puts).decode()
+        case("a Codex turn crossing into an excluded project holds that turn and later output",
+             "codex-clean-turn" in mixed_codex_body
+             and "codex-crossing-turn" not in mixed_codex_body
+             and "codex-crossed-secret-content" not in mixed_codex_body,
+             mixed_codex_body[-500:])
+
+        fake.reset()
+        sub_dir = home.projects / "s5parent" / "subagents"
+        sub_dir.mkdir(parents=True)
+        sub_secret = sub_dir / "agent-sub-secret.jsonl"
+        sub_secret.write_text(
+            json.dumps({"type": "user", "sessionId": "s5parent", "agentId": "sub-secret", "isSidechain": True,
+                        "cwd": str(secret), "timestamp": "2026-11-01T10:00:00Z",
+                        "message": {"role": "user", "content": "subagent-in-excluded-repo"}}) + "\n"
+        )
+        home.fire("SessionEnd", "s5parent:sub-secret", sub_secret, app, project=app)
+        settle()
+        case("a Claude subagent in an excluded repo is skipped even when CLAUDE_PROJECT_DIR is approved",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+
+        fake.reset()
+        sub_app = sub_dir / "agent-sub-app.jsonl"
+        sub_app.write_text(
+            json.dumps({"type": "user", "sessionId": "s5parent", "agentId": "sub-app", "isSidechain": True,
+                        "cwd": str(app), "timestamp": "2026-11-01T10:00:00Z",
+                        "message": {"role": "user", "content": "subagent-in-approved-repo"}}) + "\n"
+        )
+        sub_cmd = home.hooks["SubagentStop"][0]["hooks"][0]["command"]
+        subprocess.run(
+            ["/bin/sh", "-c", sub_cmd],
+            input=json.dumps({"hook_event_name": "SubagentStop", "session_id": "s5parent", "agent_id": "sub-app",
+                              "agent_transcript_path": str(sub_app), "cwd": str(app)}),
+            text=True, capture_output=True, env={**home.env, "CLAUDE_CODE_ENTRYPOINT": "cli",
+                                                 "CLAUDE_PROJECT_DIR": str(app)}, timeout=15,
+        )
+        wait(lambda: "create_content" in fake.tools())
+        sub_body = b"".join(fake.puts).decode()
+        case("an approved Claude subagent uploads under its own distinct id without isSidechain",
+             call(fake, "create_content").get("session", {}).get("id") == "s5parent:sub-app"
+             and "subagent-in-approved-repo" in sub_body and "isSidechain" not in sub_body,
+             {"create": call(fake, "create_content"), "body": sub_body[:300]})
+
+        fake.reset()
+        codex_sub_secret = home.codex_sessions / "rollout-c5sub-secret.jsonl"
+        codex_sub_secret.write_text(
+            json.dumps({"type": "session_meta", "timestamp": "2026-11-01T10:00:00Z",
+                        "payload": {"id": "c5sub-secret", "cwd": str(secret)}}) + "\n"
+            + json.dumps({"type": "response_item", "timestamp": "2026-11-01T10:00:01Z",
+                          "payload": {"type": "message", "role": "user",
+                                      "content": [{"type": "input_text", "text": "codex-subagent-excluded"}]}}) + "\n"
+        )
+        home.fire("SessionEnd", "c5sub-secret", codex_sub_secret, app, app="codex")
+        settle()
+        case("a Codex subagent rollout in an excluded repo is skipped independently",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+        fake.decide = lambda start: "send"
+
+        fake.reset()
         fake.space = None
         home.fire("SessionEnd", "s5n", home.session("s5n", app), app)
         settle()

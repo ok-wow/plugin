@@ -11,9 +11,11 @@ when the session ends or after 30 idle minutes. The chat is private to the
 user, and the memories okWOW learns from it start as the user's own. Secrets
 are removed before upload, but do not paste them into a session.
 
-Each session is filed by where it started (its folder, or its repository): in
-the user's default space, unless their rules send it elsewhere or skip it.
-Filing a chat in a space does not share it with the space's members.
+Each session is filed by where it started (its folder, or its repository),
+and is sent only when a rule covers that folder or repository; unapproved
+folders are held locally until you add a rule or set "Everything else" to
+Don't send. Filing a chat in a space does not share it with the space's
+members.
 
 The command is the plugin's `scripts/okwow-capture`, at
 `../../scripts/okwow-capture` relative to this `SKILL.md`. Call it `$CAPTURE`
