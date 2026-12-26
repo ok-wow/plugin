@@ -1146,6 +1146,80 @@ def main() -> int:
         settle()
         case("a Codex subagent rollout in an excluded repo is skipped independently",
              not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+
+        fake.reset()
+        vibe_login = home.capture("login", "--agent", "vibe")
+        case("Mistral Vibe signs in under its own name",
+             vibe_login.returncode == 0 and "Mistral Vibe" in fake.clients.values(),
+             vibe_login.stdout + vibe_login.stderr)
+        vibe_root = home.dir / ".vibe" / "logs" / "session" / "unified"
+
+        def write_vibe(folder: Path, origin: Path, title: str, turns_data: list[tuple[str, int, list[dict[str, Any]]]]) -> None:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "meta.json").write_text(json.dumps({
+                "session_id": folder.name, "title": title, "origin_directory": str(origin),
+            }))
+            (folder / "CURRENT").write_text(json.dumps({"generation": "01"}))
+            gdir = folder / "generations" / "01"
+            gdir.mkdir(parents=True, exist_ok=True)
+            (gdir / "manifest.json").write_text(json.dumps({"checkpoint": {"chunks": []}}))
+            hi = folder / "history-index"
+            hi.mkdir(exist_ok=True)
+            entries = []
+            messages = []
+            for idx, (tid, ms, msgs) in enumerate(turns_data):
+                entries.append([f"e{idx}", "message", None, tid, ms, ms, "completed"])
+                for m in msgs:
+                    messages.append({"source": "history", "turn_index": idx, "turn_id": tid, "message": m})
+            (hi / ("0" * 64 + ".json")).write_text(json.dumps({"entries": entries}))
+            (gdir / "checkpoint.json").write_text(json.dumps({"compaction_count": 0, "context": {"messages": messages}}))
+
+        fake.reset()
+        fake.pauses = [{"started_at": "2026-11-01T11:00:00+00:00", "ended_at": "2026-11-01T12:00:00+00:00"}]
+        fake.decide = lambda start: "send" if (start and not under(start, "github.com/acme/secret")) else "skip"
+        vibe_paused = vibe_root / "v5p"
+        write_vibe(vibe_paused, app, f"Vibe {secrets['gh']}", [
+            ("t0", 1793529000000, [{"role": "user", "content": [{"type": "text", "text": "vibe-before-pause"}]}]),
+            ("t1", 1793532600000, [
+                {"role": "user", "content": [{"type": "text", "text": "vibe-during-pause"}]},
+                {"role": "assistant", "content": [{"type": "tool_call", "id": "vc-pause", "name": "bash",
+                                                   "arguments": {"type": "json", "value": {"command": "cat .env"}}}]},
+            ]),
+            ("t2", 1793536200000, [
+                {"role": "tool", "tool_call_id": "vc-pause", "name": "bash", "outcome": "success",
+                 "content": [{"type": "text", "text": "VIBE_PAUSED_ENV=never-upload"}]},
+                {"role": "user", "content": [{"type": "text", "text": "vibe-after-pause"}]},
+            ]),
+        ])
+        vibe_up = home.capture("upload", "--harness", "vibe", str(vibe_paused))
+        vibe_body = b"".join(fake.puts).decode()
+        vibe_sent = json.dumps([c["arguments"] for c in fake.calls]) + vibe_body
+        case("a Vibe upload drops paused turns and paused tool results, redacts title, and keeps timestamps",
+             vibe_up.returncode == 0
+             and call(fake, "create_content").get("session", {}).get("agent") == "Mistral Vibe"
+             and "vibe-before-pause" in vibe_body and "vibe-after-pause" in vibe_body
+             and "vibe-during-pause" not in vibe_sent and "VIBE_PAUSED_ENV=never-upload" not in vibe_sent
+             and secrets["gh"] not in vibe_sent
+             and '"timestamp":' in vibe_body,
+             {"rc": vibe_up.returncode, "err": vibe_up.stderr, "body": vibe_body[-500:]})
+        fake.pauses = []
+
+        fake.reset()
+        vibe_mixed = vibe_root / "v5m"
+        write_vibe(vibe_mixed, app, "Vibe mixed", [
+            ("t0", 1793529000000, [{"role": "user", "content": [{"type": "text", "text": "vibe-clean-turn"}]}]),
+            ("t1", 1793532600000, [
+                {"role": "user", "content": [{"type": "text", "text": "vibe-crossing-turn"}]},
+                {"role": "assistant", "content": [{"type": "tool_call", "id": "vc-mix", "name": "read_file",
+                                                   "arguments": {"type": "json", "value": {"path": str(secret_file)}}}]},
+            ]),
+        ])
+        vibe_mix_up = home.capture("upload", "--harness", "vibe", str(vibe_mixed))
+        vibe_mix_body = b"".join(fake.puts).decode()
+        case("a Vibe turn crossing into an excluded repo holds that turn",
+             vibe_mix_up.returncode == 0
+             and "vibe-clean-turn" in vibe_mix_body and "vibe-crossing-turn" not in vibe_mix_body,
+             {"rc": vibe_mix_up.returncode, "err": vibe_mix_up.stderr, "body": vibe_mix_body[-400:]})
         fake.decide = lambda start: "send"
 
         fake.reset()
