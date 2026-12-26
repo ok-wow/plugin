@@ -12,10 +12,12 @@ CAPTURE = ROOT / "plugins" / "okwow" / "scripts" / "okwow-capture"
 SECRET = "ghp_" + "a1B2" * 9
 SEALED = "a" * 64
 COMPRESSED = "b" * 64
+TURN0_MS = 1793527200000  # 2026-11-01T10:00:00.000Z
+TURN1_MS = 1793530800000  # 2026-11-01T11:00:00.000Z
 
 
-def item(message, source="history", turn=0):
-    return {"source": source, "turn_index": turn, "turn_id": "t", "message": message}
+def item(message, source="history", turn=0, turn_id="turn-0"):
+    return {"source": source, "turn_index": turn, "turn_id": turn_id, "message": message}
 
 
 def text(value):
@@ -27,37 +29,56 @@ def write(path, data):
     path.write_text(data if isinstance(data, str) else json.dumps(data))
 
 
-def unified(folder, compactions=0):
-    write(folder / "meta.json", {"session_id": folder.name, "title": "Check", "origin_directory": "/tmp"})
+def unified(folder, compactions=0, extra_meta=None):
+    meta = {"session_id": folder.name, "title": f"Fix {SECRET}", "origin_directory": "/tmp"}
+    if extra_meta:
+        meta.update(extra_meta)
+    write(folder / "meta.json", meta)
     write(folder / "CURRENT", {"generation": "01"})
     write(folder / "generations/01/manifest.json", {"checkpoint": {"chunks": [SEALED, COMPRESSED]}})
+    write(folder / "history-index" / f"{SEALED}.json", {
+        "entries": [["e1", "message", None, "turn-0", TURN0_MS, TURN0_MS, "completed"]]
+    })
+    write(folder / "generations/01/projection-state.json", {
+        "snapshot": {"latestTurn": {"id": "turn-1", "startedAt": TURN1_MS}}
+    })
     write(folder / "chunks" / f"{SEALED}.json", [
-        item({"role": "user", "content": [text(f"use {SECRET}")]}),
-        item({"role": "user", "content": [text("injected context")]}, "injection"),
+        item({"role": "user", "content": [text(f"use {SECRET}")]}, turn=0, turn_id="turn-0"),
+        item({"role": "user", "content": [text("injected context")]}, "injection", turn=0, turn_id="turn-0"),
     ])
     (folder / "chunks" / f"{COMPRESSED}.json.gz").write_bytes(gzip.compress(json.dumps([
         item({"role": "assistant", "content": [
             {"type": "reasoning", "content": [text("think"), {"type": "redacted", "data": "ENCRYPTED"}]},
             {"type": "tool_call", "id": "c1", "name": "bash",
              "arguments": {"type": "json", "value": {"command": "cat .env"}}},
-        ], "_meta": {"x": "ENCRYPTED"}}),
+        ], "_meta": {"x": "ENCRYPTED"}}, turn=0, turn_id="turn-0"),
     ]).encode()))
     write(folder / "generations/01/checkpoint.json", {"compaction_count": compactions, "context": {"messages": [
         item({"role": "tool", "tool_call_id": "c1", "name": "bash", "outcome": "failure",
-              "content": [text("PLAIN=hidden-value")]}),
+              "content": [text("PLAIN=hidden-value")]}, turn=0, turn_id="turn-0"),
+        item({"role": "user", "content": [text("follow up")]}, turn=1, turn_id="turn-1"),
     ]}})
 
 
-def legacy(folder):
+def legacy(folder, compacted=False):
     write(folder / "meta.json", {"session_id": folder.name, "environment": {"working_directory": "/tmp"}})
-    write(folder / "messages.jsonl", "".join(json.dumps(m) + "\n" for m in [
+    rows = [
         {"role": "system", "content": "system prompt"},
-        {"role": "user", "content": "hello"},
+        {"role": "user", "content": "hello", "timestamp": "2026-11-01T10:00:00Z"},
         {"role": "user", "content": "injected context", "injected": True},
-        {"role": "assistant", "content": "running", "tool_calls": [
-            {"id": "c1", "function": {"name": "bash", "arguments": json.dumps({"command": "ls"})}}]},
+        {"role": "assistant", "content": "running", "timestamp": "2026-11-01T10:00:05Z", "tool_calls": [
+            {"id": "c1", "function": {"name": "bash", "arguments": json.dumps({"command": "ls"})}},
+            {"id": "c2", "function": {"name": "bash", "arguments": json.dumps({"command": "sleep 99"})}},
+            {"id": "c3", "function": {"name": "bash", "arguments": json.dumps({"command": "sleep 99"})}},
+        ]},
         {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "<tool_error>no</tool_error>"},
-    ]))
+        {"role": "tool", "tool_call_id": "c2", "name": "bash", "content": "<user_cancellation>stop</user_cancellation>"},
+        {"role": "tool", "tool_call_id": "c3", "name": "bash", "content": "interrupted",
+         "tool_result": {"cancelled": True}},
+    ]
+    if compacted:
+        rows.append({"role": "user", "content": "summary", "context_boundary": "compaction"})
+    write(folder / "messages.jsonl", "".join(json.dumps(m) + "\n" for m in rows))
 
 
 def main() -> int:
@@ -68,34 +89,80 @@ def main() -> int:
 
         def export(folder):
             return subprocess.run(
-                [sys.executable, str(CAPTURE), "upload", "--dry-run", "--harness", "vibe", str(folder)],
+                [sys.executable, "-I", str(CAPTURE), "upload", "--dry-run", "--harness", "vibe", str(folder)],
                 capture_output=True, text=True, env=env, check=False,
             )
 
-        def check(name, passed):
-            print(f"{'PASS' if passed else 'FAIL'} {name}")
+        def check(name, passed, detail=""):
+            print(f"{'PASS' if passed else 'FAIL'} {name}" + ("" if passed or not detail else f": {detail}"))
             if not passed:
                 failures.append(name)
 
         unified(sessions / "unified" / "one")
         sent = export(sessions / "unified" / "one")
         lines = [json.loads(line) for line in sent.stdout.splitlines()]
-        check("unified messages keep their order", [l["message"]["role"] for l in lines] == ["user", "assistant", "tool"])
-        check("tool outcome is kept", bool(lines) and lines[-1]["message"]["outcome"] == "failure")
-        check("injected, encrypted and secret data stay on the machine", not any(
-            value in sent.stdout for value in (SECRET, "ENCRYPTED", "injected context", "hidden-value")))
+        meta = json.loads(sent.stderr) if sent.returncode == 0 else {}
+        check("unified messages keep their order",
+              [l["message"]["role"] for l in lines] == ["user", "assistant", "tool", "user"], lines)
+        check("tool outcome is kept", len(lines) >= 3 and lines[2]["message"]["outcome"] == "failure")
+        check("unified lines carry timestamps from history-index and latestTurn",
+              [l.get("timestamp") for l in lines] == [
+                  "2026-11-01T10:00:00.000Z", "2026-11-01T10:00:00.000Z",
+                  "2026-11-01T10:00:00.000Z", "2026-11-01T11:00:00.000Z",
+              ], [l.get("timestamp") for l in lines])
+        check("title and payload secrets, injected and encrypted data stay on the machine",
+              SECRET not in sent.stdout and SECRET not in sent.stderr
+              and "[REDACTED" in meta.get("title", "")
+              and not any(value in sent.stdout for value in ("ENCRYPTED", "injected context", "hidden-value")),
+              meta)
 
         legacy(sessions / "session_two")
         sent = export(sessions / "session_two")
         lines = [json.loads(line) for line in sent.stdout.splitlines()]
-        check("legacy messages are converted", [l["message"]["role"] for l in lines] == ["user", "assistant", "tool"])
-        check("legacy tool call and failure are converted", len(lines) == 3
-              and lines[1]["message"]["content"][-1]["arguments"] == {"type": "json", "value": {"command": "ls"}}
-              and lines[2]["message"]["outcome"] == "failure")
+        check("legacy messages are converted",
+              [l["message"]["role"] for l in lines] == ["user", "assistant", "tool", "tool", "tool"])
+        check("legacy tool calls, failures, interruptions and timestamps are converted",
+              len(lines) == 5
+              and lines[0].get("timestamp") == "2026-11-01T10:00:00Z"
+              and lines[1]["message"]["content"][-3]["arguments"] == {"type": "json", "value": {"command": "ls"}}
+              and all(lines[i]["message"]["outcome"] == "failure" for i in (2, 3, 4)),
+              lines)
 
         unified(sessions / "unified" / "compacted", compactions=1)
         sent = export(sessions / "unified" / "compacted")
-        check("a compacted session is refused", sent.returncode != 0 and "compacted" in sent.stderr and not sent.stdout)
+        check("a compacted unified session is refused",
+              sent.returncode != 0 and "compacted" in sent.stderr and not sent.stdout)
+
+        legacy(sessions / "session_compacted", compacted=True)
+        sent = export(sessions / "session_compacted")
+        check("a compacted legacy session is refused",
+              sent.returncode != 0 and "compacted" in sent.stderr and not sent.stdout)
+
+        sub_no_meta = sessions / "unified" / "subagent-no-meta"
+        sub_no_meta.mkdir(parents=True)
+        sent = export(sub_no_meta)
+        check("a subagent folder without meta.json is refused", sent.returncode != 0 and not sent.stdout)
+
+        unified(sessions / "unified" / "child-parent", extra_meta={"parent_session_id": "one"})
+        sent = export(sessions / "unified" / "child-parent")
+        check("a child session with parent_session_id is refused",
+              sent.returncode != 0 and "child" in sent.stderr and not sent.stdout)
+
+        unified(sessions / "unified" / "child-spawned", extra_meta={"spawned_by_session_id": "one"})
+        sent = export(sessions / "unified" / "child-spawned")
+        check("a child session with spawned_by_session_id is refused",
+              sent.returncode != 0 and "child" in sent.stderr and not sent.stdout)
+
+        outside = Path(home, "outside.json")
+        outside.write_text("[]")
+        escaped = sessions / "unified" / "symlink-escape"
+        unified(escaped)
+        target = escaped / "chunks" / f"{SEALED}.json"
+        target.unlink()
+        target.symlink_to(outside)
+        sent = export(escaped)
+        check("a chunk symlink leading outside the session folder is refused",
+              sent.returncode != 0 and "outside" in sent.stderr and not sent.stdout)
     return 1 if failures else 0
 
 
