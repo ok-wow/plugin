@@ -14,7 +14,8 @@ variable; the `session` argument's own description names examples. Pass
 `{"id": "<that id>", "label": "<the repository or worktree you work in>"}`.
 Use the same id for the whole session. With it, a claim belongs to this
 session alone. Without it, every session on this connection shares one claim,
-so two of them can work the same task at once.
+so two of them can work the same task at once. Other apps and other people
+are refused either way, because each app signs in on its own.
 
 ## Find a task
 
@@ -29,6 +30,9 @@ blocked task until a person acts.
 Call `update_task` with `action: "start"` before any work. `start` takes
 nothing else; send `todos` in a separate call. `create_task` with
 `start: true` creates a task and claims it in one call.
+
+A task with no owner was handed to whoever takes it. `assign` it to `me`
+first, so it shows as yours, then `start` it.
 
 - Refused because it is blocked: tell the user what the block says.
 - Refused because it is closed: `reopen` it only if the user wants it done
@@ -75,8 +79,9 @@ answers in okWOW and unblocks the task there; `list_tasks` then shows
 ## Finish
 
 - `complete` with a `report`: what you did, the outcome, how you checked it,
-  what is unsure or unfinished, and what the work produced. Completing ends
-  your claim.
+  what is unsure or unfinished, and what the work produced. Put a link to
+  each result, such as a pull request, in the report's `outputs`. Completing
+  ends your claim.
 - `drop` with a `reason` when the task should not be done.
 - `reopen` a closed task before you close it again.
 
