@@ -1127,10 +1127,11 @@ class Session:
         self.held_start: Optional[dict[str, str]] = None
         self._secret_calls: set[str] = set()
         self._paused_calls: set[str] = set()
+        meta_title = ""
         if app.read_meta:
             meta = app.read_meta(path)
             self.id = meta.get("session_id") or path.name
-            self.title = redact(meta.get("title") or "")
+            meta_title = redact(meta.get("title") or "")
         entries = []
         if app.entries is None:
             with path.open("rb") as f:
@@ -1146,6 +1147,16 @@ class Session:
             for entry in app.entries(path):
                 if isinstance(entry, dict):
                     entries.append(entry)
+        if app.name == "vibe" and pauses:
+            for entry in entries:
+                message = entry.get("message")
+                if (
+                    entry.get("source") == "history"
+                    and isinstance(message, dict)
+                    and message.get("role") in ("user", "assistant", "tool")
+                    and entry_time(entry) is None
+                ):
+                    raise CaptureError("capture was paused at some point and a Vibe turn carries no time")
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         if start and policy_check and entries:
             cutoff, offending = mixed_project_cutoff(app.name, entries, start, policy_check)
@@ -1154,6 +1165,8 @@ class Session:
                 self.held_start = offending
                 entries = entries[:cutoff]
                 flags = flags[:cutoff]
+        if meta_title and not any(flags) and not self.held_mixed_project:
+            self.title = meta_title
         for entry, paused in zip(entries, flags):
             if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
                 self._record_paused_calls(app.name, entry)
@@ -1377,12 +1390,15 @@ def vibe_iso(value: Any) -> Optional[str]:
     if isinstance(value, str):
         return value if entry_time({"timestamp": value}) is not None else None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        dt = datetime.fromtimestamp(value / 1000.0, timezone.utc)
+        try:
+            dt = datetime.fromtimestamp(value / 1000.0, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
         return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     return None
 
 
-def vibe_turn_spans(folder: Path, generation: str) -> dict[str, tuple[str, Optional[str]]]:
+def vibe_turn_spans(folder: Path) -> dict[str, tuple[str, Optional[str]]]:
     spans: dict[str, tuple[datetime, Optional[datetime]]] = {}
 
     def record(turn_id: str, start_raw: Any, end_raw: Any = None) -> None:
@@ -1392,8 +1408,13 @@ def vibe_turn_spans(folder: Path, generation: str) -> dict[str, tuple[str, Optio
         start_dt = entry_time({"timestamp": start_iso})
         if start_dt is None:
             return
-        end_iso = vibe_iso(end_raw)
-        end_dt = entry_time({"timestamp": end_iso}) if end_iso else None
+        if end_raw is not None:
+            end_iso = vibe_iso(end_raw)
+            end_dt = entry_time({"timestamp": end_iso}) if end_iso else None
+            if end_dt is None:
+                return
+        else:
+            end_dt = None
         prev = spans.get(turn_id)
         if prev is None:
             spans[turn_id] = (start_dt, end_dt)
@@ -1412,19 +1433,25 @@ def vibe_turn_spans(folder: Path, generation: str) -> dict[str, tuple[str, Optio
                 for row in (data.get("entries") if isinstance(data, dict) else None) or []:
                     if isinstance(row, list) and len(row) >= 5 and isinstance(row[3], str):
                         record(row[3], row[4], row[5] if len(row) >= 6 else None)
-    projection = f"generations/{generation}/projection-state.json"
-    if (folder / projection).exists():
-        with contextlib.suppress(CaptureError):
-            data = vibe_json(folder, projection)
-            snap = data.get("snapshot") if isinstance(data, dict) else None
-            if isinstance(snap, dict):
-                latest = snap.get("latestTurn")
-                if isinstance(latest, dict) and isinstance(latest.get("id"), str):
-                    record(latest["id"], latest.get("startedAt"), latest.get("completedAt"))
-                entries = (snap.get("history") or {}).get("entries") if isinstance(snap.get("history"), dict) else None
-                for item in entries or []:
-                    if isinstance(item, dict) and isinstance(item.get("turnId"), str):
-                        record(item["turnId"], item.get("createdAt"), item.get("updatedAt"))
+    generations = folder / "generations"
+    if generations.is_dir():
+        for gen_dir in sorted(generations.iterdir()):
+            if not gen_dir.is_dir() or not _VIBE_GENERATION.fullmatch(gen_dir.name):
+                continue
+            projection = f"generations/{gen_dir.name}/projection-state.json"
+            if not (folder / projection).exists():
+                continue
+            with contextlib.suppress(CaptureError):
+                data = vibe_json(folder, projection)
+                snap = data.get("snapshot") if isinstance(data, dict) else None
+                if isinstance(snap, dict):
+                    latest = snap.get("latestTurn")
+                    if isinstance(latest, dict) and isinstance(latest.get("id"), str):
+                        record(latest["id"], latest.get("startedAt"), latest.get("completedAt"))
+                    entries = (snap.get("history") or {}).get("entries") if isinstance(snap.get("history"), dict) else None
+                    for item in entries or []:
+                        if isinstance(item, dict) and isinstance(item.get("turnId"), str):
+                            record(item["turnId"], item.get("createdAt"), item.get("updatedAt"))
 
     def fmt(dt: datetime) -> str:
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -1471,7 +1498,7 @@ def vibe_unified(folder: Path) -> list[Any]:
         for digest in manifest["checkpoint"].get("chunks") or []:
             items.extend(vibe_chunk(folder, digest, budget))
         items.extend(checkpoint["context"].get("messages") or [])
-        turn_spans = vibe_turn_spans(folder, generation)
+        turn_spans = vibe_turn_spans(folder)
         ordered_turns: list[str] = []
         for item in items:
             tid = item.get("turn_id") if isinstance(item, dict) else None
@@ -1565,6 +1592,10 @@ def vibe_text(block: Any) -> Optional[dict[str, Any]]:
         return {"type": "image"}
     resource = block.get("resource")
     if kind == "resource" and isinstance(resource, dict) and isinstance(resource.get("text"), str):
+        uri = resource.get("uri") if isinstance(resource.get("uri"), str) else ""
+        uri_path = urllib.parse.unquote(urllib.parse.urlsplit(uri).path) if uri else ""
+        if touches_secrets(uri) or (uri_path and touches_secrets(uri_path)):
+            return {"type": "text", "text": SECRETS_OMITTED}
         return {"type": "text", "text": resource["text"]}
     return None
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import gzip
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,7 +59,11 @@ def unified(folder, compactions=0, extra_meta=None):
     write(folder / "generations/01/checkpoint.json", {"compaction_count": compactions, "context": {"messages": [
         item({"role": "tool", "tool_call_id": "c1", "name": "bash", "outcome": "failure",
               "content": [text("PLAIN=hidden-value")]}, turn=0, turn_id="turn-0"),
-        item({"role": "user", "content": [text("follow up")]}, turn=1, turn_id="turn-1"),
+        item({"role": "user", "content": [
+            text("follow up"),
+            {"type": "resource", "resource": {"uri": "file:///tmp/.env", "text": "DB_PASS_PLAIN=secret-from-resource"}},
+            {"type": "resource", "resource": {"uri": "file:///tmp/readme.md", "text": "normal attached note"}},
+        ]}, turn=1, turn_id="turn-1"),
     ]}})
 
 
@@ -115,6 +122,11 @@ def main() -> int:
               and "[REDACTED" in meta.get("title", "")
               and not any(value in sent.stdout for value in ("ENCRYPTED", "injected context", "hidden-value")),
               meta)
+        check("attached .env resource is omitted while non-secret resource text is kept",
+              "secret-from-resource" not in sent.stdout
+              and "[output that may hold secrets omitted]" in sent.stdout
+              and "normal attached note" in sent.stdout,
+              lines[-1] if lines else sent.stdout)
 
         legacy(sessions / "session_two")
         sent = export(sessions / "session_two")
@@ -163,6 +175,39 @@ def main() -> int:
         sent = export(escaped)
         check("a chunk symlink leading outside the session folder is refused",
               sent.returncode != 0 and "outside" in sent.stderr and not sent.stdout)
+
+        loader = importlib.machinery.SourceFileLoader("okwow_capture_vibe_test", str(CAPTURE))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        sys.modules[loader.name] = mod
+        loader.exec_module(mod)
+
+        missing_span = sessions / "unified" / "missing-span"
+        unified(missing_span)
+        (missing_span / "generations/01/projection-state.json").write_text("{corrupt")
+        pause_window = [(datetime(2026, 11, 1, 10, 30, tzinfo=timezone.utc),
+                         datetime(2026, 11, 1, 11, 30, tzinfo=timezone.utc))]
+        try:
+            mod.Session(mod.APPS["vibe"], missing_span, pauses=pause_window)
+            refused_unstamped = False
+        except mod.CaptureError:
+            refused_unstamped = True
+        check("with pauses, a Vibe turn with no recorded span fails closed instead of inheriting an earlier turn",
+              refused_unstamped)
+
+        paused_title = sessions / "unified" / "paused-title"
+        unified(paused_title, extra_meta={"title": "paused-first-prompt-leak"})
+        first_turn_pause = [(datetime(2026, 11, 1, 9, 30, tzinfo=timezone.utc),
+                             datetime(2026, 11, 1, 10, 30, tzinfo=timezone.utc))]
+        sess = mod.Session(mod.APPS["vibe"], paused_title, pauses=first_turn_pause)
+        check("meta.json title is dropped when any turn is paused",
+              sess.title == "" and len(sess.lines) == 1 and "follow up" in sess.lines[0],
+              {"title": sess.title, "lines": sess.lines})
+
+        clean_pause = [(datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
+                        datetime(2026, 11, 1, 13, 0, tzinfo=timezone.utc))]
+        clean_sess = mod.Session(mod.APPS["vibe"], paused_title, pauses=clean_pause)
+        check("meta.json title is kept when no turn is paused or held",
+              clean_sess.title == "paused-first-prompt-leak", clean_sess.title)
     return 1 if failures else 0
 
 

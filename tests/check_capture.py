@@ -1179,7 +1179,7 @@ def main() -> int:
         fake.pauses = [{"started_at": "2026-11-01T11:00:00+00:00", "ended_at": "2026-11-01T12:00:00+00:00"}]
         fake.decide = lambda start: "send" if (start and not under(start, "github.com/acme/secret")) else "skip"
         vibe_paused = vibe_root / "v5p"
-        write_vibe(vibe_paused, app, f"Vibe {secrets['gh']}", [
+        write_vibe(vibe_paused, app, "paused-turn-meta-title", [
             ("t0", 1793529000000, 1793529300000, [{"role": "user", "content": [{"type": "text", "text": "vibe-before-pause"}]}]),
             ("t0b", 1793530200000, 1793531400000, [{"role": "user", "content": [{"type": "text", "text": "vibe-straddling-pause"}]}]),
             ("t1", 1793532600000, 1793532900000, [
@@ -1196,16 +1196,48 @@ def main() -> int:
         vibe_up = home.capture("upload", "--harness", "vibe", str(vibe_paused))
         vibe_body = b"".join(fake.puts).decode()
         vibe_sent = json.dumps([c["arguments"] for c in fake.calls]) + vibe_body
-        case("a Vibe upload drops paused and straddling turns and paused tool results, redacts title, and keeps timestamps",
+        case("a Vibe upload drops paused and straddling turns, paused tool results, and meta title, and keeps timestamps",
              vibe_up.returncode == 0
              and call(fake, "create_content").get("session", {}).get("agent") == "Mistral Vibe"
+             and "title" not in call(fake, "create_content")
+             and "paused-turn-meta-title" not in vibe_sent
              and "vibe-before-pause" in vibe_body and "vibe-after-pause" in vibe_body
              and "vibe-straddling-pause" not in vibe_sent
              and "vibe-during-pause" not in vibe_sent and "VIBE_PAUSED_ENV=never-upload" not in vibe_sent
-             and secrets["gh"] not in vibe_sent
              and '"timestamp":' in vibe_body and '"_end_timestamp"' not in vibe_body,
-             {"rc": vibe_up.returncode, "err": vibe_up.stderr, "body": vibe_body[-500:]})
+             {"rc": vibe_up.returncode, "err": vibe_up.stderr, "create": call(fake, "create_content"),
+              "body": vibe_body[-500:]})
+
+        fake.reset()
+        vibe_unstamped = vibe_root / "v5u"
+        write_vibe(vibe_unstamped, app, "Vibe unstamped", [
+            ("t0", 1793529000000, 1793529300000, [{"role": "user", "content": [{"type": "text", "text": "vibe-stamped"}]}]),
+        ])
+        ckpt_path = vibe_unstamped / "generations" / "01" / "checkpoint.json"
+        ckpt = json.loads(ckpt_path.read_text())
+        ckpt["context"]["messages"].append({
+            "source": "history", "turn_index": 1, "turn_id": "t-missing-span",
+            "message": {"role": "user", "content": [{"type": "text", "text": "vibe-written-during-pause-no-span"}]},
+        })
+        ckpt_path.write_text(json.dumps(ckpt))
+        vibe_unstamped_up = home.capture("upload", "--harness", "vibe", str(vibe_unstamped))
+        case("with pauses, a Vibe session with an unstamped turn is refused instead of inheriting an earlier turn",
+             vibe_unstamped_up.returncode != 0 and not fake.puts and "create_content" not in fake.tools(),
+             {"rc": vibe_unstamped_up.returncode, "err": vibe_unstamped_up.stderr, "tools": fake.tools()})
         fake.pauses = []
+
+        fake.reset()
+        vibe_clean = vibe_root / "v5c"
+        write_vibe(vibe_clean, app, f"Vibe {secrets['gh']}", [
+            ("t0", 1793529000000, 1793529300000, [{"role": "user", "content": [{"type": "text", "text": "vibe-clean-only"}]}]),
+        ])
+        vibe_clean_up = home.capture("upload", "--harness", "vibe", str(vibe_clean))
+        vibe_clean_sent = json.dumps([c["arguments"] for c in fake.calls]) + b"".join(fake.puts).decode()
+        case("a clean Vibe upload keeps its redacted meta title",
+             vibe_clean_up.returncode == 0
+             and "[REDACTED" in (call(fake, "create_content").get("title") or "")
+             and secrets["gh"] not in vibe_clean_sent,
+             {"rc": vibe_clean_up.returncode, "create": call(fake, "create_content")})
 
         fake.reset()
         vibe_mixed = vibe_root / "v5m"
@@ -1219,10 +1251,12 @@ def main() -> int:
         ])
         vibe_mix_up = home.capture("upload", "--harness", "vibe", str(vibe_mixed))
         vibe_mix_body = b"".join(fake.puts).decode()
-        case("a Vibe turn crossing into an excluded repo holds that turn",
+        case("a Vibe turn crossing into an excluded repo holds that turn and drops meta title",
              vibe_mix_up.returncode == 0
+             and "title" not in call(fake, "create_content")
              and "vibe-clean-turn" in vibe_mix_body and "vibe-crossing-turn" not in vibe_mix_body,
-             {"rc": vibe_mix_up.returncode, "err": vibe_mix_up.stderr, "body": vibe_mix_body[-400:]})
+             {"rc": vibe_mix_up.returncode, "err": vibe_mix_up.stderr, "create": call(fake, "create_content"),
+              "body": vibe_mix_body[-400:]})
 
         fake.reset()
         fake.decide = lambda start: "send"
