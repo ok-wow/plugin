@@ -18,4 +18,5 @@ jobs:
       - run: python3 tests/check_redaction.py
       - run: python3 tests/check_capture.py
       - run: python3 tests/check_coverage.py
+      - run: python3 tests/check_vibe.py
       - run: git diff --check

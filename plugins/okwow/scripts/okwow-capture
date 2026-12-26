@@ -23,9 +23,11 @@ import base64
 import contextlib
 import fcntl
 import functools
+import gzip
 import hashlib
 import hmac
 import http.server
+import io
 import json
 import math
 import os
@@ -49,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 PRODUCTION_SERVER = "https://api.okwow.ai/mcp"
-AGENTS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI"}
+AGENTS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "vibe": "Mistral Vibe"}
 LEGACY_CLIENT_NAME = "okWOW plugin"
 PROTOCOL_VERSION = "2025-06-18"
 DEFAULT_IDLE_MINUTES = 30
@@ -868,7 +870,8 @@ def session_file(app: "App", path: Path) -> Path:
         raise CaptureError(f"{path} is not one of the app's session files")
     real = Path(os.path.realpath(path))
     info = real.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+    expected = stat.S_ISDIR if app.folder_sessions else stat.S_ISREG
+    if not expected(info.st_mode) or info.st_uid != os.getuid():
         raise CaptureError(f"{path} is not one of the app's session files")
     if info.st_size > MAX_SESSION_BYTES:
         raise CaptureError(f"{path} is {info.st_size} bytes; capture reads at most {MAX_SESSION_BYTES}")
@@ -920,9 +923,11 @@ def pause_flags(
         raise CaptureError("capture was paused at some point and this session's records carry no time")
     known = next(at for at in times if at is not None)
     flags = []
-    for at in times:
+    for entry, at in zip(entries, times):
         known = at or known
-        flags.append(any(start <= known and (end is None or known < end) for start, end in pauses))
+        span_end = entry_time({"timestamp": entry.get("_end_timestamp")})
+        end_at = span_end if span_end is not None and span_end > known else known
+        flags.append(any(start <= end_at and (end is None or known < end) for start, end in pauses))
     return flags
 
 
@@ -974,6 +979,12 @@ def entry_paths(agent: str, entry: dict[str, Any], base_dir: str) -> list[str]:
             with contextlib.suppress(ValueError, TypeError):
                 arguments = json.loads(arguments)
             found.extend(_extract_input_paths(arguments, base_dir))
+    elif agent == "vibe" and entry.get("source") == "history":
+        message = entry.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            for block in message.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_call":
+                    found.extend(_extract_input_paths(block.get("arguments"), base_dir))
     return found
 
 
@@ -1057,6 +1068,14 @@ def is_user_turn(agent: str, entry: dict[str, Any]) -> bool:
                     text = _TAG_BLOCK.sub("", block.get("text", "")).strip()
                     if text and not text.startswith(("# AGENTS.md", "<")):
                         return True
+    if agent == "vibe" and entry.get("source") == "history":
+        message = entry.get("message")
+        if isinstance(message, dict) and message.get("role") == "user":
+            for block in message.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = _TAG_BLOCK.sub("", block.get("text") or "").strip()
+                    if text and not text.startswith("<"):
+                        return True
     return False
 
 
@@ -1108,16 +1127,36 @@ class Session:
         self.held_start: Optional[dict[str, str]] = None
         self._secret_calls: set[str] = set()
         self._paused_calls: set[str] = set()
+        meta_title = ""
+        if app.read_meta:
+            meta = app.read_meta(path)
+            self.id = meta.get("session_id") or path.name
+            meta_title = redact(meta.get("title") or "")
         entries = []
-        with path.open("rb") as f:
-            for raw in f:
-                self.source_bytes += len(raw)
-                try:
-                    entry = json.loads(raw.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
+        if app.entries is None:
+            with path.open("rb") as f:
+                for raw in f:
+                    self.source_bytes += len(raw)
+                    try:
+                        entry = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict):
+                        entries.append(entry)
+        else:
+            for entry in app.entries(path):
                 if isinstance(entry, dict):
                     entries.append(entry)
+        if app.name == "vibe" and pauses:
+            for entry in entries:
+                message = entry.get("message")
+                if (
+                    entry.get("source") == "history"
+                    and isinstance(message, dict)
+                    and message.get("role") in ("user", "assistant", "tool")
+                    and entry_time(entry) is None
+                ):
+                    raise CaptureError("capture was paused at some point and a Vibe turn carries no time")
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         if start and policy_check and entries:
             cutoff, offending = mixed_project_cutoff(app.name, entries, start, policy_check)
@@ -1126,6 +1165,8 @@ class Session:
                 self.held_start = offending
                 entries = entries[:cutoff]
                 flags = flags[:cutoff]
+        if meta_title and not any(flags) and not self.held_mixed_project:
+            self.title = meta_title
         for entry, paused in zip(entries, flags):
             if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
                 self._record_paused_calls(app.name, entry)
@@ -1159,6 +1200,16 @@ class Session:
                         arguments = json.loads(arguments)
                     if touches_secrets(tool_input_text(arguments)):
                         self._secret_calls.add(call_id)
+        elif agent == "vibe" and entry.get("source") == "history":
+            message = entry.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                for block in message.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_call":
+                        call_id = block.get("id") or ""
+                        if call_id:
+                            self._paused_calls.add(call_id)
+                            if touches_secrets(tool_input_text(block.get("arguments") or {})):
+                                self._secret_calls.add(call_id)
 
     def payload(self) -> bytes:
         return ("\n".join(self.lines) + "\n").encode()
@@ -1216,6 +1267,52 @@ class Session:
             kept.pop("isSidechain", None)
         return kept
 
+    def _vibe(self, entry: dict[str, Any]) -> Optional[dict[str, Any]]:
+        message = entry.get("message") if isinstance(entry, dict) else None
+        if not isinstance(message, dict) or entry.get("source") != "history":
+            return None
+        role = message.get("role")
+        blocks = [b for b in message.get("content") or [] if isinstance(b, dict)]
+        kept: dict[str, Any] = {"role": role}
+        if role == "user":
+            content = [c for c in map(vibe_text, blocks) if c]
+            for block in content:
+                self._prompt(block.get("text") or "")
+        elif role == "assistant":
+            content = []
+            for block in blocks:
+                kind = block.get("type")
+                if kind == "text":
+                    content.append(vibe_text(block))
+                elif kind == "reasoning":
+                    thoughts = [c for c in map(vibe_text, block.get("content") or []) if c]
+                    content.append({"type": "reasoning", "content": thoughts})
+                elif kind == "tool_call":
+                    call_id = block.get("id") or ""
+                    arguments = block.get("arguments") or {}
+                    if call_id and touches_secrets(tool_input_text(arguments)):
+                        self._secret_calls.add(call_id)
+                    content.append({"type": "tool_call", "id": block.get("id"), "name": block.get("name"),
+                                    "arguments": arguments})
+        elif role == "tool":
+            call_id = message.get("tool_call_id")
+            if call_id in self._paused_calls:
+                return None
+            kept.update({k: message.get(k) for k in ("tool_call_id", "name", "outcome")})
+            content = [c for c in map(vibe_text, blocks) if c]
+            if call_id in self._secret_calls:
+                content = [{"type": "text", "text": SECRETS_OMITTED}]
+        else:
+            return None
+        record: dict[str, Any] = {
+            "source": "history",
+            "turn_index": entry.get("turn_index"),
+            "message": {**kept, "content": content},
+        }
+        if isinstance(entry.get("timestamp"), str) and entry["timestamp"]:
+            record["timestamp"] = entry["timestamp"]
+        return record
+
     def _codex(self, entry: dict[str, Any]) -> Optional[dict[str, Any]]:
         payload = entry.get("payload") or {}
         if entry.get("type") == "session_meta":
@@ -1256,6 +1353,251 @@ def tool_input_text(value: Any) -> str:
     if isinstance(value, list):
         return "\n".join(tool_input_text(v) for v in value)
     return ""
+
+
+_VIBE_CHUNK = re.compile(r"[0-9a-f]{64}")
+_VIBE_GENERATION = re.compile(r"[0-9]+")
+_VIBE_FAILURE_TAGS = ("<tool_error>", "<user_cancellation>")
+
+
+def vibe_bytes(folder: Path, relative: str) -> bytes:
+    path = folder / relative
+    if not Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(folder))):
+        raise CaptureError(f"{path} leads outside its session folder")
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_SESSION_BYTES:
+        raise CaptureError(f"{path} is not a session file capture can read")
+    return path.read_bytes()
+
+
+def vibe_json(folder: Path, relative: str) -> Any:
+    try:
+        return json.loads(vibe_bytes(folder, relative))
+    except (OSError, ValueError) as error:
+        raise CaptureError(f"cannot read {folder / relative}: {error}") from error
+
+
+def vibe_meta(folder: Path) -> dict[str, Any]:
+    meta = vibe_json(folder, "meta.json")
+    if not isinstance(meta, dict):
+        raise CaptureError(f"{folder / 'meta.json'} is not a session description")
+    if meta.get("parent_session_id") or meta.get("spawned_by_session_id"):
+        raise CaptureError(f"{folder} is a Vibe child session and cannot be exported")
+    return meta
+
+
+def vibe_iso(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        return value if entry_time({"timestamp": value}) is not None else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            dt = datetime.fromtimestamp(value / 1000.0, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return None
+
+
+def vibe_turn_spans(folder: Path) -> dict[str, tuple[str, Optional[str]]]:
+    spans: dict[str, tuple[datetime, Optional[datetime]]] = {}
+
+    def record(turn_id: str, start_raw: Any, end_raw: Any = None) -> None:
+        start_iso = vibe_iso(start_raw)
+        if not start_iso:
+            return
+        start_dt = entry_time({"timestamp": start_iso})
+        if start_dt is None:
+            return
+        if end_raw is not None:
+            end_iso = vibe_iso(end_raw)
+            end_dt = entry_time({"timestamp": end_iso}) if end_iso else None
+            if end_dt is None:
+                return
+        else:
+            end_dt = None
+        prev = spans.get(turn_id)
+        if prev is None:
+            spans[turn_id] = (start_dt, end_dt)
+        else:
+            earliest = min(prev[0], start_dt)
+            ends = [t for t in (prev[1], end_dt) if t is not None]
+            spans[turn_id] = (earliest, max(ends) if ends else None)
+
+    history_index = folder / "history-index"
+    if history_index.is_dir():
+        for path in sorted(history_index.iterdir()):
+            if path.suffix != ".json":
+                continue
+            with contextlib.suppress(CaptureError):
+                data = vibe_json(folder, f"history-index/{path.name}")
+                for row in (data.get("entries") if isinstance(data, dict) else None) or []:
+                    if isinstance(row, list) and len(row) >= 5 and isinstance(row[3], str):
+                        record(row[3], row[4], row[5] if len(row) >= 6 else None)
+    generations = folder / "generations"
+    if generations.is_dir():
+        for gen_dir in sorted(generations.iterdir()):
+            if not gen_dir.is_dir() or not _VIBE_GENERATION.fullmatch(gen_dir.name):
+                continue
+            projection = f"generations/{gen_dir.name}/projection-state.json"
+            if not (folder / projection).exists():
+                continue
+            with contextlib.suppress(CaptureError):
+                data = vibe_json(folder, projection)
+                snap = data.get("snapshot") if isinstance(data, dict) else None
+                if isinstance(snap, dict):
+                    latest = snap.get("latestTurn")
+                    if isinstance(latest, dict) and isinstance(latest.get("id"), str):
+                        record(latest["id"], latest.get("startedAt"), latest.get("completedAt"))
+                    entries = (snap.get("history") or {}).get("entries") if isinstance(snap.get("history"), dict) else None
+                    for item in entries or []:
+                        if isinstance(item, dict) and isinstance(item.get("turnId"), str):
+                            record(item["turnId"], item.get("createdAt"), item.get("updatedAt"))
+
+    def fmt(dt: datetime) -> str:
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    return {tid: (fmt(s), fmt(e) if e and e > s else None) for tid, (s, e) in spans.items()}
+
+
+def vibe_chunk(folder: Path, digest: str, budget: list[int]) -> list[Any]:
+    if not _VIBE_CHUNK.fullmatch(digest):
+        raise CaptureError(f"{folder} names an invalid chunk")
+    name = f"chunks/{digest}.json"
+    if (folder / name).exists():
+        raw = vibe_bytes(folder, name)
+        budget[0] += len(raw)
+        if budget[0] > MAX_SESSION_BYTES:
+            raise CaptureError(f"{folder} holds chunks larger than {MAX_SESSION_BYTES} bytes")
+        try:
+            return json.loads(raw)
+        except ValueError as error:
+            raise CaptureError(f"cannot read {folder / name}: {error}") from error
+    try:
+        remaining = MAX_SESSION_BYTES - budget[0]
+        with gzip.open(io.BytesIO(vibe_bytes(folder, name + ".gz"))) as f:
+            body = f.read(max(remaining, 0) + 1)
+        budget[0] += len(body)
+        if budget[0] > MAX_SESSION_BYTES:
+            raise CaptureError(f"{folder} holds a chunk too large to read")
+        return json.loads(body)
+    except (OSError, ValueError) as error:
+        raise CaptureError(f"cannot read {folder / name}.gz: {error}") from error
+
+
+def vibe_unified(folder: Path) -> list[Any]:
+    try:
+        generation = vibe_json(folder, "CURRENT")["generation"]
+        if not _VIBE_GENERATION.fullmatch(generation):
+            raise CaptureError(f"{folder} names an invalid generation")
+        manifest = vibe_json(folder, f"generations/{generation}/manifest.json")
+        checkpoint = vibe_json(folder, f"generations/{generation}/checkpoint.json")
+        if checkpoint.get("compaction_count"):
+            raise CaptureError(f"{folder} was compacted, so its full history cannot be exported")
+        budget = [0]
+        items: list[Any] = []
+        for digest in manifest["checkpoint"].get("chunks") or []:
+            items.extend(vibe_chunk(folder, digest, budget))
+        items.extend(checkpoint["context"].get("messages") or [])
+        turn_spans = vibe_turn_spans(folder)
+        ordered_turns: list[str] = []
+        for item in items:
+            tid = item.get("turn_id") if isinstance(item, dict) else None
+            if isinstance(tid, str) and tid and (not ordered_turns or ordered_turns[-1] != tid):
+                ordered_turns.append(tid)
+        next_start: dict[str, str] = {}
+        for i, tid in enumerate(ordered_turns):
+            for later in ordered_turns[i + 1:]:
+                if later in turn_spans:
+                    next_start[tid] = turn_spans[later][0]
+                    break
+        meta_end: Optional[str] = None
+        with contextlib.suppress(CaptureError):
+            meta_end = vibe_iso(vibe_meta(folder).get("end_time"))
+        stamped: list[Any] = []
+        for item in items:
+            if isinstance(item, dict) and not item.get("timestamp"):
+                tid = item.get("turn_id") or ""
+                span = turn_spans.get(tid)
+                if span:
+                    start_iso, end_iso = span
+                    end_iso = end_iso or next_start.get(tid) or meta_end
+                    updated = {**item, "timestamp": start_iso}
+                    if end_iso:
+                        updated["_end_timestamp"] = end_iso
+                    item = updated
+            stamped.append(item)
+        return stamped
+    except (KeyError, TypeError, AttributeError) as error:
+        raise CaptureError(f"{folder} is in a Vibe session format capture does not know") from error
+
+
+def vibe_legacy(folder: Path) -> Iterator[dict[str, Any]]:
+    turn = -1
+    for raw in vibe_bytes(folder, "messages.jsonl").decode("utf-8", "replace").splitlines():
+        try:
+            message = json.loads(raw)
+            role = message.get("role")
+        except (ValueError, AttributeError):
+            continue
+        if message.get("context_boundary") == "compaction":
+            raise CaptureError(f"{folder} was compacted, so its full history cannot be exported")
+        text = message.get("content")
+        content: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+        converted: dict[str, Any] = {"role": role, "content": content}
+        if role == "user":
+            turn += not message.get("injected")
+            content.extend({"type": "image"} for _ in message.get("images") or [])
+        elif role == "assistant":
+            if message.get("reasoning_content"):
+                content.insert(0, {"type": "reasoning", "content": [
+                    {"type": "text", "text": message["reasoning_content"]}]})
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                arguments = function.get("arguments") or ""
+                try:
+                    parsed = {"type": "json", "value": json.loads(arguments)}
+                except ValueError:
+                    parsed = {"type": "invalid_json", "raw": arguments}
+                content.append({"type": "tool_call", "id": call.get("id"), "name": function.get("name"),
+                                "arguments": parsed})
+        elif role == "tool":
+            cancelled = (message.get("tool_result") or {}).get("cancelled")
+            failed = cancelled or str(text or "").startswith(_VIBE_FAILURE_TAGS)
+            converted.update(tool_call_id=message.get("tool_call_id"), name=message.get("name"),
+                             outcome="failure" if failed else "success")
+        else:
+            continue
+        record: dict[str, Any] = {
+            "source": "injection" if message.get("injected") else "history",
+            "turn_index": max(turn, 0),
+            "message": converted,
+        }
+        ts = vibe_iso(message.get("timestamp"))
+        if ts:
+            record["timestamp"] = ts
+        yield record
+
+
+def vibe_entries(folder: Path) -> Iterator[Any]:
+    yield from vibe_unified(folder) if (folder / "CURRENT").is_file() else vibe_legacy(folder)
+
+
+def vibe_text(block: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(block, dict):
+        return None
+    kind = block.get("type")
+    if kind in ("text", "summary"):
+        return {"type": kind, "text": block.get("text")}
+    if kind == "image":
+        return {"type": "image"}
+    resource = block.get("resource")
+    if kind == "resource" and isinstance(resource, dict) and isinstance(resource.get("text"), str):
+        uri = resource.get("uri") if isinstance(resource.get("uri"), str) else ""
+        uri_path = urllib.parse.unquote(urllib.parse.urlsplit(uri).path) if uri else ""
+        if touches_secrets(uri) or (uri_path and touches_secrets(uri_path)):
+            return {"type": "text", "text": SECRETS_OMITTED}
+        return {"type": "text", "text": resource["text"]}
+    return None
 
 
 def git(cwd: str, *args: str) -> str:
@@ -1331,11 +1673,15 @@ class App:
     parse: Callable[[Session, dict[str, Any]], Optional[dict[str, Any]]]
     session_env: tuple[str, ...] = ()
     folder_env: tuple[str, ...] = ()
+    entries: Optional[Callable[[Path], Iterator[Any]]] = None
+    folder_sessions: bool = False
+    read_meta: Optional[Callable[[Path], dict[str, Any]]] = None
 
     def owns_file(self, path: Path) -> bool:
         real = Path(os.path.realpath(path))
         roots = [Path(os.path.realpath(r)) for r in self.session_dirs()]
-        return real.suffix == ".jsonl" and any(real.is_relative_to(root) for root in roots)
+        named = (real / "meta.json").is_file() if self.folder_sessions else real.suffix == ".jsonl"
+        return named and any(real.is_relative_to(root) for root in roots)
 
     def owns_env(self, env: Mapping[str, str]) -> bool:
         return any(k == m or (m.endswith("_") and k.startswith(m)) for k in env for m in self.env_markers)
@@ -1375,6 +1721,19 @@ def _codex_hook_start(app: App, event: dict[str, Any], env: Mapping[str, str], p
     return _codex_file_start(session_file(app, path)) or event.get("cwd") or ""
 
 
+def _vibe_dirs() -> list[Path]:
+    return [Path(os.environ.get("VIBE_HOME") or Path.home() / ".vibe") / "logs" / "session"]
+
+
+def _vibe_file_start(path: Path) -> str:
+    meta = vibe_meta(path)
+    return meta.get("origin_directory") or (meta.get("environment") or {}).get("working_directory") or ""
+
+
+def _vibe_hook_start(app: App, event: dict[str, Any], env: Mapping[str, str], path: Path) -> str:
+    return _vibe_file_start(session_file(app, path)) or event.get("cwd") or ""
+
+
 APPS = {
     app.name: app
     for app in (
@@ -1383,6 +1742,8 @@ APPS = {
             session_env=("CLAUDE_CODE_SESSION_ID",), folder_env=("CLAUDE_PROJECT_DIR",)),
         App("codex", AGENTS["codex"], ("CODEX_",), _codex_dirs, _codex_hook_start, _codex_file_start, Session._codex,
             session_env=("CODEX_THREAD_ID",)),
+        App("vibe", AGENTS["vibe"], ("VIBE_",), _vibe_dirs, _vibe_hook_start, _vibe_file_start, Session._vibe,
+            entries=vibe_entries, folder_sessions=True, read_meta=vibe_meta),
     )
 }
 
@@ -1569,7 +1930,7 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
         app = APPS.get(record.get("harness", ""))
         is_unapproved = record.get("skip_reason") == "unapproved"
         is_mixed = record.get("held_reason") == "mixed_project"
-        if app is None or time.time() - modified < idle:
+        if app is None or app.folder_sessions or time.time() - modified < idle:
             continue
         if handled(record, modified) and not (is_unapproved or is_mixed):
             continue
@@ -1628,7 +1989,7 @@ def watch(key: str) -> None:
                 return
             wait = idle - (time.time() - modified)
             app = APPS.get(record.get("harness", ""))
-            if app is None:
+            if app is None or app.folder_sessions:
                 return
             if wait <= 0:
                 try:
@@ -2132,6 +2493,8 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
             records[os.path.realpath(record.get("path", ""))] = record
     report: dict[str, Any] = {"days": days, "agents": {}}
     for app in APPS.values():
+        if app.folder_sessions:
+            continue
         counts: Counter[str] = Counter()
         ids: Counter[str] = Counter()
         found: set[str] = set()
