@@ -195,6 +195,22 @@ codex mcp add okwow --url https://api.okwow.ai/mcp
 codex mcp login okwow
 ```
 
+### Grok CLI
+
+```bash
+grok mcp add --transport http okwow https://api.okwow.ai/mcp
+grok mcp login okwow
+```
+
+### Antigravity CLI
+
+```bash
+agy mcp add okwow https://api.okwow.ai/mcp
+```
+
+Then run `/mcp` in `agy`, authenticate `okwow`, approve access in the browser
+and paste the code back.
+
 ### Claude (claude.ai and Claude Desktop)
 
 Open Customize → Connectors, choose Add custom connector, name it okWOW and
@@ -207,6 +223,23 @@ In ChatGPT settings, open Apps & Connectors, turn on developer mode under
 Advanced settings, and create a connector with the URL
 `https://api.okwow.ai/mcp` and OAuth authentication. Sign in to okWOW and
 approve access.
+
+### Which account and which approvals
+
+Each app signs in on its own, with the okWOW account the browser is signed in
+to at that moment. Check that it is the account whose spaces the agent should
+work in; to switch, sign the app in again after changing the account in the
+browser.
+
+A run nobody watches cannot approve a tool call, so allow the okWOW tools
+for it up front:
+
+- Claude Code: `claude -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__update_task"`
+- Grok CLI: `grok -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__update_task"`
+- Codex: `codex exec -c 'mcp_servers.okwow.tools.update_task.approval_mode="approve"' "<prompt>"`
+- Antigravity CLI: `agy --settings '{"permissions":{"allow":["mcp(okwow/list_tasks)","mcp(okwow/update_task)"]}}' -p "<prompt>"`
+
+List every okWOW tool the run needs.
 
 ## Tools
 
