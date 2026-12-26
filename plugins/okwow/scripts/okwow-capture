@@ -22,8 +22,8 @@ import argparse
 import base64
 import contextlib
 import fcntl
-import gzip
 import functools
+import gzip
 import hashlib
 import hmac
 import http.server
@@ -923,9 +923,11 @@ def pause_flags(
         raise CaptureError("capture was paused at some point and this session's records carry no time")
     known = next(at for at in times if at is not None)
     flags = []
-    for at in times:
+    for entry, at in zip(entries, times):
         known = at or known
-        flags.append(any(start <= known and (end is None or known < end) for start, end in pauses))
+        span_end = entry_time({"timestamp": entry.get("_end_timestamp")})
+        end_at = span_end if span_end is not None and span_end > known else known
+        flags.append(any(start <= end_at and (end is None or known < end) for start, end in pauses))
     return flags
 
 
@@ -1127,10 +1129,10 @@ class Session:
         self._paused_calls: set[str] = set()
         if app.read_meta:
             meta = app.read_meta(path)
-            self.id = meta.get("session_id") or ""
+            self.id = meta.get("session_id") or path.name
             self.title = redact(meta.get("title") or "")
         entries = []
-        if app.entries is jsonl_entries:
+        if app.entries is None:
             with path.open("rb") as f:
                 for raw in f:
                     self.source_bytes += len(raw)
@@ -1330,13 +1332,6 @@ class Session:
         return entry
 
 
-def jsonl_entries(path: Path) -> Iterator[Any]:
-    with path.open(encoding="utf-8", errors="replace") as f:
-        for raw in f:
-            with contextlib.suppress(ValueError):
-                yield json.loads(raw)
-
-
 def tool_input_text(value: Any) -> str:
     if isinstance(value, str):
         return value
@@ -1387,8 +1382,26 @@ def vibe_iso(value: Any) -> Optional[str]:
     return None
 
 
-def vibe_turn_times(folder: Path, generation: str) -> dict[str, str]:
-    found: dict[str, str] = {}
+def vibe_turn_spans(folder: Path, generation: str) -> dict[str, tuple[str, Optional[str]]]:
+    spans: dict[str, tuple[datetime, Optional[datetime]]] = {}
+
+    def record(turn_id: str, start_raw: Any, end_raw: Any = None) -> None:
+        start_iso = vibe_iso(start_raw)
+        if not start_iso:
+            return
+        start_dt = entry_time({"timestamp": start_iso})
+        if start_dt is None:
+            return
+        end_iso = vibe_iso(end_raw)
+        end_dt = entry_time({"timestamp": end_iso}) if end_iso else None
+        prev = spans.get(turn_id)
+        if prev is None:
+            spans[turn_id] = (start_dt, end_dt)
+        else:
+            earliest = min(prev[0], start_dt)
+            ends = [t for t in (prev[1], end_dt) if t is not None]
+            spans[turn_id] = (earliest, max(ends) if ends else None)
+
     history_index = folder / "history-index"
     if history_index.is_dir():
         for path in sorted(history_index.iterdir()):
@@ -1398,9 +1411,7 @@ def vibe_turn_times(folder: Path, generation: str) -> dict[str, str]:
                 data = vibe_json(folder, f"history-index/{path.name}")
                 for row in (data.get("entries") if isinstance(data, dict) else None) or []:
                     if isinstance(row, list) and len(row) >= 5 and isinstance(row[3], str):
-                        ts = vibe_iso(row[4])
-                        if ts:
-                            found.setdefault(row[3], ts)
+                        record(row[3], row[4], row[5] if len(row) >= 6 else None)
     projection = f"generations/{generation}/projection-state.json"
     if (folder / projection).exists():
         with contextlib.suppress(CaptureError):
@@ -1409,16 +1420,16 @@ def vibe_turn_times(folder: Path, generation: str) -> dict[str, str]:
             if isinstance(snap, dict):
                 latest = snap.get("latestTurn")
                 if isinstance(latest, dict) and isinstance(latest.get("id"), str):
-                    ts = vibe_iso(latest.get("startedAt"))
-                    if ts:
-                        found.setdefault(latest["id"], ts)
+                    record(latest["id"], latest.get("startedAt"), latest.get("completedAt"))
                 entries = (snap.get("history") or {}).get("entries") if isinstance(snap.get("history"), dict) else None
                 for item in entries or []:
                     if isinstance(item, dict) and isinstance(item.get("turnId"), str):
-                        ts = vibe_iso(item.get("createdAt"))
-                        if ts:
-                            found.setdefault(item["turnId"], ts)
-    return found
+                        record(item["turnId"], item.get("createdAt"), item.get("updatedAt"))
+
+    def fmt(dt: datetime) -> str:
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    return {tid: (fmt(s), fmt(e) if e and e > s else None) for tid, (s, e) in spans.items()}
 
 
 def vibe_chunk(folder: Path, digest: str, budget: list[int]) -> list[Any]:
@@ -1460,13 +1471,33 @@ def vibe_unified(folder: Path) -> list[Any]:
         for digest in manifest["checkpoint"].get("chunks") or []:
             items.extend(vibe_chunk(folder, digest, budget))
         items.extend(checkpoint["context"].get("messages") or [])
-        turn_times = vibe_turn_times(folder, generation)
+        turn_spans = vibe_turn_spans(folder, generation)
+        ordered_turns: list[str] = []
+        for item in items:
+            tid = item.get("turn_id") if isinstance(item, dict) else None
+            if isinstance(tid, str) and tid and (not ordered_turns or ordered_turns[-1] != tid):
+                ordered_turns.append(tid)
+        next_start: dict[str, str] = {}
+        for i, tid in enumerate(ordered_turns):
+            for later in ordered_turns[i + 1:]:
+                if later in turn_spans:
+                    next_start[tid] = turn_spans[later][0]
+                    break
+        meta_end: Optional[str] = None
+        with contextlib.suppress(CaptureError):
+            meta_end = vibe_iso(vibe_meta(folder).get("end_time"))
         stamped: list[Any] = []
         for item in items:
             if isinstance(item, dict) and not item.get("timestamp"):
-                ts = turn_times.get(item.get("turn_id") or "")
-                if ts:
-                    item = {**item, "timestamp": ts}
+                tid = item.get("turn_id") or ""
+                span = turn_spans.get(tid)
+                if span:
+                    start_iso, end_iso = span
+                    end_iso = end_iso or next_start.get(tid) or meta_end
+                    updated = {**item, "timestamp": start_iso}
+                    if end_iso:
+                        updated["_end_timestamp"] = end_iso
+                    item = updated
             stamped.append(item)
         return stamped
     except (KeyError, TypeError, AttributeError) as error:
@@ -1611,7 +1642,7 @@ class App:
     parse: Callable[[Session, dict[str, Any]], Optional[dict[str, Any]]]
     session_env: tuple[str, ...] = ()
     folder_env: tuple[str, ...] = ()
-    entries: Callable[[Path], Iterator[Any]] = jsonl_entries
+    entries: Optional[Callable[[Path], Iterator[Any]]] = None
     folder_sessions: bool = False
     read_meta: Optional[Callable[[Path], dict[str, Any]]] = None
 
@@ -1868,7 +1899,7 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
         app = APPS.get(record.get("harness", ""))
         is_unapproved = record.get("skip_reason") == "unapproved"
         is_mixed = record.get("held_reason") == "mixed_project"
-        if app is None or time.time() - modified < idle:
+        if app is None or app.folder_sessions or time.time() - modified < idle:
             continue
         if handled(record, modified) and not (is_unapproved or is_mixed):
             continue
@@ -1927,7 +1958,7 @@ def watch(key: str) -> None:
                 return
             wait = idle - (time.time() - modified)
             app = APPS.get(record.get("harness", ""))
-            if app is None:
+            if app is None or app.folder_sessions:
                 return
             if wait <= 0:
                 try:
