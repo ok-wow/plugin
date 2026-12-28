@@ -140,6 +140,23 @@ def main() -> int:
               and all(lines[i]["message"]["outcome"] == "failure" for i in (2, 3, 4)),
               lines)
 
+        separated = sessions / "session_separators"
+        write(separated / "meta.json", {"session_id": separated.name, "environment": {"working_directory": "/tmp"}})
+        write(separated / "messages.jsonl", "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in [
+            {"role": "user", "content": "show the config", "timestamp": "2026-11-01T10:00:00Z"},
+            {"role": "assistant", "content": "reading\u2028it now\u2029\u0085", "timestamp": "2026-11-01T10:00:05Z",
+             "tool_calls": [{"id": "c9", "function": {"name": "bash", "arguments": json.dumps({"command": "cat .env"})}}]},
+            {"role": "tool", "tool_call_id": "c9", "name": "bash", "content": "DB_PASS_PLAIN=never-sent",
+             "tool_result": "plain text result"},
+        ]))
+        sent = export(separated)
+        check("a legacy line holding U+2028, U+2029 or U+0085 stays whole, so its .env output is omitted",
+              sent.returncode == 0 and "never-sent" not in sent.stdout
+              and "[output that may hold secrets omitted]" in sent.stdout and "reading" in sent.stdout,
+              sent.stdout or sent.stderr)
+        check("a legacy tool_result that is not an object is read without a traceback",
+              "Traceback" not in sent.stderr, sent.stderr)
+
         unified(sessions / "unified" / "compacted", compactions=1)
         sent = export(sessions / "unified" / "compacted")
         check("a compacted unified session is refused",
@@ -195,13 +212,23 @@ def main() -> int:
               refused_unstamped)
 
         paused_title = sessions / "unified" / "paused-title"
-        unified(paused_title, extra_meta={"title": "paused-first-prompt-leak"})
+        unified(paused_title, extra_meta={"title": "paused-first-prompt-leak", "end_time": "2026-11-01T11:10:00Z"})
         first_turn_pause = [(datetime(2026, 11, 1, 9, 30, tzinfo=timezone.utc),
                              datetime(2026, 11, 1, 10, 30, tzinfo=timezone.utc))]
         sess = mod.Session(mod.APPS["vibe"], paused_title, pauses=first_turn_pause)
         check("meta.json title is dropped when any turn is paused",
               sess.title == "" and len(sess.lines) == 1 and "follow up" in sess.lines[0],
               {"title": sess.title, "lines": sess.lines})
+
+        open_turn = sessions / "unified" / "open-turn"
+        unified(open_turn)
+        later_pause = [(datetime(2026, 11, 1, 11, 30, tzinfo=timezone.utc), None)]
+        try:
+            mod.Session(mod.APPS["vibe"], open_turn, pauses=later_pause)
+            refused_open = False
+        except mod.CaptureError:
+            refused_open = True
+        check("with a pause after a Vibe turn began, a turn with no recorded end fails closed", refused_open)
 
         clean_pause = [(datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
                         datetime(2026, 11, 1, 13, 0, tzinfo=timezone.utc))]

@@ -962,14 +962,21 @@ def entry_tool_calls(agent: str, entry: dict[str, Any]) -> Iterator[tuple[str, b
                 with contextlib.suppress(ValueError, TypeError):
                     arguments = json.loads(arguments)
                 yield call_id, touches_secrets(tool_input_text(arguments))
-    elif agent == "vibe" and entry.get("source") == "history":
-        message = entry.get("message")
-        if isinstance(message, dict) and message.get("role") == "assistant":
-            for block in message.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "tool_call":
-                    call_id = block.get("id") or ""
-                    if call_id:
-                        yield call_id, touches_secrets(tool_input_text(block.get("arguments") or {}))
+    elif agent == "vibe":
+        for block in vibe_blocks(entry, "assistant", "tool_call"):
+            call_id = block.get("id") or ""
+            if call_id:
+                yield call_id, touches_secrets(tool_input_text(block.get("arguments") or {}))
+
+
+def vibe_blocks(entry: dict[str, Any], role: str, kind: str = "") -> Iterator[dict[str, Any]]:
+    message = entry.get("message")
+    if entry.get("source") != "history" or not isinstance(message, dict) or message.get("role") != role:
+        return
+    content = message.get("content")
+    for block in content if isinstance(content, list) else []:
+        if isinstance(block, dict) and (not kind or block.get("type") == kind):
+            yield block
 
 
 ABS_PATH = re.compile(r"(?:^|[\s'\"=:,(])((?:/|~/)[A-Za-z0-9._+@/-]+)")
@@ -1020,12 +1027,9 @@ def entry_paths(agent: str, entry: dict[str, Any], base_dir: str) -> list[str]:
             with contextlib.suppress(ValueError, TypeError):
                 arguments = json.loads(arguments)
             found.extend(_extract_input_paths(arguments, base_dir))
-    elif agent == "vibe" and entry.get("source") == "history":
-        message = entry.get("message")
-        if isinstance(message, dict) and message.get("role") == "assistant":
-            for block in message.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "tool_call":
-                    found.extend(_extract_input_paths(block.get("arguments"), base_dir))
+    elif agent == "vibe":
+        for block in vibe_blocks(entry, "assistant", "tool_call"):
+            found.extend(_extract_input_paths(block.get("arguments"), base_dir))
     return found
 
 
@@ -1122,14 +1126,11 @@ def is_user_turn(agent: str, entry: dict[str, Any]) -> bool:
                     text = _TAG_BLOCK.sub("", block.get("text", "")).strip()
                     if text and not text.startswith(("# AGENTS.md", "<")):
                         return True
-    if agent == "vibe" and entry.get("source") == "history":
-        message = entry.get("message")
-        if isinstance(message, dict) and message.get("role") == "user":
-            for block in message.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text = _TAG_BLOCK.sub("", block.get("text") or "").strip()
-                    if text and not text.startswith("<"):
-                        return True
+    if agent == "vibe":
+        for block in vibe_blocks(entry, "user", "text"):
+            text = _TAG_BLOCK.sub("", block.get("text") or "").strip()
+            if text and not text.startswith("<"):
+                return True
     return False
 
 
@@ -1300,6 +1301,12 @@ class Session:
                     and entry_time(entry) is None
                 ):
                     raise CaptureError("capture was paused at some point and a Vibe turn carries no time")
+                began = entry_time(entry)
+                if entry.get("_end_open") and began and any(end is None or end > began for _, end in pauses):
+                    raise CaptureError(
+                        "capture was paused after a Vibe turn began, and the turn has no recorded end; "
+                        "upload it once the session has ended"
+                    )
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         if start and policy_check and entries:
             cuts = [mixed_project_cutoff(app.name, entries, start, policy_check, flags)]
@@ -1402,7 +1409,7 @@ class Session:
         if not isinstance(message, dict) or entry.get("source") != "history":
             return None
         role = message.get("role")
-        blocks = [b for b in message.get("content") or [] if isinstance(b, dict)]
+        blocks = list(vibe_blocks(entry, role)) if isinstance(role, str) else []
         kept: dict[str, Any] = {"role": role}
         if role == "user":
             content = [c for c in map(vibe_text, blocks) if c]
@@ -1650,6 +1657,8 @@ def vibe_unified(folder: Path) -> list[Any]:
                     updated = {**item, "timestamp": start_iso}
                     if end_iso:
                         updated["_end_timestamp"] = end_iso
+                    else:
+                        updated["_end_open"] = True
                     item = updated
             stamped.append(item)
         return stamped
@@ -1659,12 +1668,16 @@ def vibe_unified(folder: Path) -> list[Any]:
 
 def vibe_legacy(folder: Path) -> Iterator[dict[str, Any]]:
     turn = -1
-    for raw in vibe_bytes(folder, "messages.jsonl").decode("utf-8", "replace").splitlines():
+    # EXTERNAL(Vibe): messages.jsonl keeps U+2028, U+2029 and U+0085 unescaped inside
+    # strings, and Vibe splits it on newlines only
+    for raw in vibe_bytes(folder, "messages.jsonl").decode("utf-8", "replace").split("\n"):
         try:
             message = json.loads(raw)
-            role = message.get("role")
-        except (ValueError, AttributeError):
+        except ValueError:
             continue
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
         if message.get("context_boundary") == "compaction":
             raise CaptureError(f"{folder} was compacted, so its full history cannot be exported")
         text = message.get("content")
@@ -1678,7 +1691,9 @@ def vibe_legacy(folder: Path) -> Iterator[dict[str, Any]]:
                 content.insert(0, {"type": "reasoning", "content": [
                     {"type": "text", "text": message["reasoning_content"]}]})
             for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
+                if not isinstance(call, dict):
+                    raise CaptureError(f"{folder} is in a Vibe session format capture does not know")
+                function = call.get("function") if isinstance(call.get("function"), dict) else {}
                 arguments = function.get("arguments") or ""
                 try:
                     parsed = {"type": "json", "value": json.loads(arguments)}
@@ -1687,7 +1702,8 @@ def vibe_legacy(folder: Path) -> Iterator[dict[str, Any]]:
                 content.append({"type": "tool_call", "id": call.get("id"), "name": function.get("name"),
                                 "arguments": parsed})
         elif role == "tool":
-            cancelled = (message.get("tool_result") or {}).get("cancelled")
+            result = message.get("tool_result")
+            cancelled = result.get("cancelled") if isinstance(result, dict) else False
             failed = cancelled or str(text or "").startswith(_VIBE_FAILURE_TAGS)
             converted.update(tool_call_id=message.get("tool_call_id"), name=message.get("name"),
                              outcome="failure" if failed else "success")

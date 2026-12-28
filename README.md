@@ -153,7 +153,8 @@ sessions going to okWOW?" for the current state.
   automatically. `okwow-capture upload --harness vibe <session folder>` sends
   one; add `--dry-run` to write it out as one JSONL file instead. Exported
   unified sessions carry per-turn timestamps and drop any turn whose span
-  overlaps a pause window.
+  overlaps a pause window. A turn with no recorded end that began before a
+  pause is refused until the session has ended.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
