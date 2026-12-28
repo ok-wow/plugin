@@ -179,12 +179,17 @@ def checked_server(url: str) -> str:
     raise CaptureError(f"{parts.scheme}://{host} is not an okWOW server; capture only sends to okwow.ai")
 
 
+# The server a login is signing in to, before it is pinned: plain http follows it, not server().
+SIGNING_IN: Optional[str] = None
+
+
 def checked_endpoint(url: str) -> str:
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
     if parts.scheme == "https" and host:
         return url
-    if parts.scheme == "http" and host in LOOPBACK and urllib.parse.urlsplit(server()).hostname in LOOPBACK:
+    trusted = SIGNING_IN or server()
+    if parts.scheme == "http" and host in LOOPBACK and urllib.parse.urlsplit(trusted).hostname in LOOPBACK:
         return url
     # TODO: build this message with a shared origin_of(url) helper, so that a signed
     # upload URL's path and query can never reach an error or the log
@@ -1549,14 +1554,19 @@ def command_login(args: argparse.Namespace) -> None:
         pinned = bool(pending.get("pinned"))
     else:
         url = checked_server(resolve_server(args.server)[0])
-    if args.headless:
-        print("Open this URL in a browser, sign in to okWOW, then run\n"
-              f"  okwow-capture login --agent {args.agent} --finish '<code#state>'\n"
-              f"with the code okWOW shows (within {PENDING_MINUTES} minutes):\n"
-              f"{headless_start(url, args.agent, args.redirect_uri, pinned)}")
-        return
-    ask_once(args.agent)
-    outcome = headless_finish(args.agent, args.finish) if args.finish else login(url, args.agent)
+    global SIGNING_IN
+    SIGNING_IN = url
+    try:
+        if args.headless:
+            print("Open this URL in a browser, sign in to okWOW, then run\n"
+                  f"  okwow-capture login --agent {args.agent} --finish '<code#state>'\n"
+                  f"with the code okWOW shows (within {PENDING_MINUTES} minutes):\n"
+                  f"{headless_start(url, args.agent, args.redirect_uri, pinned)}")
+            return
+        ask_once(args.agent)
+        outcome = headless_finish(args.agent, args.finish) if args.finish else login(url, args.agent)
+    finally:
+        SIGNING_IN = None
     if pinned:  # only once the sign-in has succeeded, so a failed one leaves the pin as it was
         write_json(CONFIG_FILE, {**config(), "server": url})
     print(f"Signed {AGENTS[args.agent]} in to okWOW as {outcome.get('email') or 'you'}. Its okWOW tools use this "

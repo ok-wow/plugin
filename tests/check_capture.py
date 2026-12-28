@@ -956,8 +956,9 @@ def main() -> int:
         redirect = "https://app.example/mcp-login/code"
         pending = home.config / "capture-pending-gemini.json"
 
-        def start_headless(*extra: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
-            done = home.capture("login", "--agent", "gemini", "--headless", *extra)
+        def start_headless(*extra: str, env: dict[str, str] | None = None,
+                           ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+            done = home.capture("login", "--agent", "gemini", "--headless", *extra, env=env)
             found = re.search(r"https?://\S+/authorize\?\S+", done.stdout)
             return done, dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(found.group(0)).query)) if found else {}
 
@@ -1145,6 +1146,24 @@ def main() -> int:
         case("the pending sign-in still finishes after a refused --server",
              done.returncode == 0 and "pat@example.com" in done.stdout and not pending.exists(),
              done.stdout + done.stderr)
+
+        # A loopback --server with nothing else naming it: the sign-in talks to it over plain http.
+        no_env = {"OKWOW_MCP_URL": ""}
+        (home.config / "capture.json").unlink(missing_ok=True)
+        done = home.capture("login", "--agent", "gemini", "--server", home.url, env=no_env)
+        found = home.config / "capture.json"
+        case("browser login --server <loopback> with OKWOW_MCP_URL empty signs in and pins it",
+             done.returncode == 0 and "pat@example.com" in done.stdout and found.exists()
+             and json.loads(found.read_text()).get("server") == home.url, done.stdout + done.stderr)
+        (home.config / "capture.json").unlink(missing_ok=True)
+        _, query = start_headless("--redirect-uri", redirect, "--server", home.url, env=no_env)
+        started = bool(query)
+        done = home.capture("login", "--agent", "gemini", "--finish", "#".join(consent(query)), env=no_env) \
+            if started else None
+        case("headless login --server <loopback> with OKWOW_MCP_URL empty starts, finishes and pins it",
+             started and done is not None and done.returncode == 0 and "pat@example.com" in done.stdout
+             and found.exists() and json.loads(found.read_text()).get("server") == home.url,
+             done.stdout + done.stderr if done else "the headless start printed no authorize URL")
         if saved_config is not None:
             (home.config / "capture.json").write_bytes(saved_config)
 
