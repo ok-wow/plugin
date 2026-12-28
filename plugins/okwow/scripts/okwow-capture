@@ -908,11 +908,23 @@ def pause_flags(
     times = [entry_time(entry) for entry in entries]
     if not any(times):
         raise CaptureError("capture was paused at some point and this session's records carry no time")
-    known = next(at for at in times if at is not None)
+    after: list[Optional[datetime]] = []
+    upcoming = None
+    for at in reversed(times):
+        upcoming = at or upcoming
+        after.append(upcoming)
+    after.reverse()
     flags = []
-    for at in times:
-        known = at or known
-        flags.append(any(start <= known and (end is None or known < end) for start, end in pauses))
+    before = None
+    for at, following in zip(times, after):
+        if at is not None:
+            before = at
+            flags.append(any(start <= at and (end is None or at < end) for start, end in pauses))
+        else:
+            flags.append(any(
+                (following is None or start <= following) and (before is None or end is None or before < end)
+                for start, end in pauses
+            ))
     return flags
 
 
@@ -948,6 +960,8 @@ class Session:
         self.lines: list[str] = []
         self._secret_calls: set[str] = set()
         self._paused_calls: set[str] = set()
+        self._paused_titles: set[str] = set()
+        self.paused = False
         entries = []
         for raw in path.open(encoding="utf-8", errors="replace"):
             try:
@@ -959,10 +973,15 @@ class Session:
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         for entry, paused in zip(entries, flags):
             if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
+                self.paused = True
                 for call_id, secret in entry_tool_calls(app.name, entry):
                     self._paused_calls.add(call_id)
                     if secret:
                         self._secret_calls.add(call_id)
+                if entry.get("type") == "custom-title" and entry.get("customTitle"):
+                    self._paused_titles.add(entry["customTitle"])
+                continue
+            if self.paused and entry.get("isCompactSummary"):
                 continue
             kept = app.parse(self, entry)
             if kept is not None:
@@ -982,6 +1001,8 @@ class Session:
         if kind not in KEEP_CLAUDE_LINES:
             return None
         if kind == "custom-title":
+            if entry.get("customTitle") in self._paused_titles:
+                return None
             self.title = redact(entry.get("customTitle") or "") or self.title
             return {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
         if entry.get("isSidechain"):
@@ -1249,6 +1270,10 @@ def upload(
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
     session = Session(app, path, read_pauses(settings))
+    if session.paused and not (session.id and session.first_prompt):
+        log(f"skip {key}: written while capture was paused")
+        mark(key, app, path, start=start, skipped="skip")
+        return None
     if not session.id:
         raise CaptureError(f"{path} has no session id")
     if not session.first_prompt:

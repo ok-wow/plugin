@@ -459,6 +459,10 @@ class Home:
         path = self.dir / ".local" / "state" / "okwow" / "capture.log"
         return path.read_text() if path.exists() else ""
 
+    def state(self) -> dict[str, Any]:
+        path = self.dir / ".local" / "state" / "okwow" / "capture-state.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
     def token(self, agent: str = "claude") -> Path:
         return self.config / f"capture-token-{agent}.json"
 
@@ -839,6 +843,15 @@ def main() -> int:
                 for kind in ("user", "assistant"):
                     f.write(json.dumps({"type": kind, "sessionId": "s5p", "cwd": str(app), "timestamp": at,
                                         "message": {"role": kind, "content": f"{kind} {text}"}}) + "\n")
+                if text == "before-the-pause":
+                    f.write(json.dumps({"type": "custom-title", "customTitle": "title-early-in-the-pause",
+                                        "sessionId": "s5p"}) + "\n")
+                if text == "after-the-pause":
+                    f.write(json.dumps({"type": "custom-title", "customTitle": "title-early-in-the-pause",
+                                        "sessionId": "s5p"}) + "\n")
+                    f.write(json.dumps({"type": "user", "sessionId": "s5p", "cwd": str(app), "isCompactSummary": True,
+                                        "timestamp": "2026-11-01T12:00:02Z",
+                                        "message": {"role": "user", "content": "summary-restating-the-pause"}}) + "\n")
                 if text == "during-the-pause":
                     f.write(json.dumps({"type": "custom-title", "customTitle": "title-during-the-pause",
                                         "sessionId": "s5p"}) + "\n")
@@ -861,6 +874,24 @@ def main() -> int:
              body[-600:])
         case("a tool result arriving after a pause for a call started during the pause is dropped",
              "never-upload-from-paused-call" not in sent, body[-600:])
+        case("an untimed title set early in a pause is dropped, along with later copies of it",
+             "title-early-in-the-pause" not in sent, sent[-600:])
+        case("a compaction summary written after a pause is dropped",
+             "summary-restating-the-pause" not in sent, body[-600:])
+
+        fake.reset()
+        wholly = home.projects / "s5w.jsonl"
+        with wholly.open("w") as f:
+            for kind in ("user", "assistant"):
+                f.write(json.dumps({"type": kind, "sessionId": "s5w", "cwd": str(app), "timestamp": "2026-11-01T11:30:00Z",
+                                    "message": {"role": kind, "content": f"{kind} wholly-in-the-pause"}}) + "\n")
+        home.fire("SessionEnd", "s5w", wholly, app)
+        wait(lambda: "skip claude:s5w" in home.log())
+        case("a session written wholly inside a pause is skipped as paused, not failed",
+             not fake.puts and "skip claude:s5w: written while capture was paused" in home.log()
+             and "error claude:s5w" not in home.log()
+             and home.state()["sessions"].get("claude:s5w", {}).get("skipped") == "skip",
+             home.log()[-400:])
 
         fake.reset()
         codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
