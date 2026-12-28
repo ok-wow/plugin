@@ -984,6 +984,9 @@ def main() -> int:
              grown["excluded_paused"] == 2 and grown["excluded_rule"] == 1 and grown["stalled"] == 1
              and not grown["late"],
              dict(grown))
+        fake.reset()
+        home.fire("SessionEnd", "s5f", failing, app)
+        wait(lambda: "create_content" in fake.tools())
 
         fake.reset()
         unapproved_repo = home.repo("unapproved", "https://github.com/acme/unapproved")
@@ -1012,8 +1015,9 @@ def main() -> int:
         home.capture("sweep", "--idle-minutes", "0")
         uploaded_after = wait(lambda: "create_content" in fake.tools())
         case("once approved, sweep uploads the held session without modifying the file",
-             uploaded_after and call(fake, "create_content").get("session", {}).get("id") == "s5u",
-             fake.tools())
+             uploaded_after and any(c["name"] == "create_content" and c["arguments"].get("session", {}).get("id") == "s5u"
+                                    for c in fake.calls),
+             [(c["name"], c["arguments"].get("session", {}).get("id")) for c in fake.calls])
         fake.decide = lambda start: "send"
         fake.reason = "rule"
 
