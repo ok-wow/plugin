@@ -921,8 +921,9 @@ def pause_flags(
             before = at
             flags.append(any(start <= at and (end is None or at < end) for start, end in pauses))
         else:
+            lower = before if before is not None else following
             flags.append(any(
-                (following is None or start <= following) and (before is None or end is None or before < end)
+                (following is None or start <= following) and (end is None or lower < end)
                 for start, end in pauses
             ))
     return flags
@@ -973,7 +974,7 @@ class Session:
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         for entry, paused in zip(entries, flags):
             if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
-                self.paused = True
+                self.paused = self.paused or entry_time(entry) is not None
                 for call_id, secret in entry_tool_calls(app.name, entry):
                     self._paused_calls.add(call_id)
                     if secret:

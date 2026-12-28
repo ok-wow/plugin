@@ -894,6 +894,26 @@ def main() -> int:
              home.log()[-400:])
 
         fake.reset()
+        after_old_pause = home.projects / "s5o.jsonl"
+        after_old_pause.write_text(
+            json.dumps({"type": "file-history-snapshot", "snapshot": {"timestamp": "2026-11-02T09:00:00Z"}}) + "\n"
+            + json.dumps({"type": "custom-title", "customTitle": "title-after-an-old-pause", "sessionId": "s5o"}) + "\n"
+            + "".join(json.dumps({"type": kind, "sessionId": "s5o", "cwd": str(app), "timestamp": at, **extra,
+                                  "message": {"role": kind, "content": text}}) + "\n"
+                      for kind, at, text, extra in [
+                          ("user", "2026-11-02T09:00:01Z", "prompt-after-an-old-pause", {}),
+                          ("assistant", "2026-11-02T09:00:05Z", "answer-after-an-old-pause", {}),
+                          ("user", "2026-11-02T09:30:00Z", "summary-after-an-old-pause", {"isCompactSummary": True}),
+                      ]))
+        home.fire("SessionEnd", "s5o", after_old_pause, app)
+        wait(lambda: "create_content" in fake.tools())
+        old_body = b"".join(fake.puts).decode()
+        case("leading untimed lines of a session that began after a pause ended are not treated as paused",
+             "summary-after-an-old-pause" in old_body
+             and call(fake, "create_content").get("title") == "title-after-an-old-pause",
+             old_body[-600:])
+
+        fake.reset()
         codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
         with codex_paused.open("w") as f:
             f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T11:05:00Z",
