@@ -1537,6 +1537,8 @@ def headless_finish(agent: str, pasted: str) -> dict[str, Any]:
 def command_login(args: argparse.Namespace) -> None:
     if args.headless and args.finish:
         raise CaptureError("--headless and --finish are separate steps; run one at a time")
+    if args.server and args.finish:
+        raise CaptureError("--server goes with --headless; --finish uses the server the sign-in started with")
     if args.redirect_uri and not args.headless:
         raise CaptureError("--redirect-uri goes with --headless")
     pinned = bool(args.server)  # only an explicit --server pins; the env var and the default never do

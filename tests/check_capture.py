@@ -1131,6 +1131,20 @@ def main() -> int:
              headless_pin("--server", home.url, finish=lambda code, state: f"{code}#wrong-{state}") == (False, None))
         case("headless start with --server and an expired finish pins nothing",
              headless_pin("--server", home.url, expire=True) == (False, None))
+
+        (home.config / "capture.json").unlink(missing_ok=True)
+        _, query = start_headless("--redirect-uri", redirect)
+        code, state = consent(query)
+        grants = len(fake.grants)
+        done = home.capture("login", "--agent", "gemini", "--finish", f"{code}#{state}",
+                            "--server", "https://staging.example.test/mcp")
+        case("finish with --server is refused before any exchange, pins nothing and keeps the pending sign-in",
+             done.returncode != 0 and "--server" in done.stderr and len(fake.grants) == grants
+             and pending.exists() and not (home.config / "capture.json").exists(), done.stdout + done.stderr)
+        done = home.capture("login", "--agent", "gemini", "--finish", f"{code}#{state}")
+        case("the pending sign-in still finishes after a refused --server",
+             done.returncode == 0 and "pat@example.com" in done.stdout and not pending.exists(),
+             done.stdout + done.stderr)
         if saved_config is not None:
             (home.config / "capture.json").write_bytes(saved_config)
 
