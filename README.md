@@ -131,14 +131,19 @@ sessions going to okWOW?" for the current state.
   when a rule covers its folder or repository; unapproved folders are held
   locally (and asked about once on session start) until you approve or dismiss
   them. If a turn crosses into another git repository that is excluded or
-  unapproved, or into a folder an explicit rule skips (including via a
-  symlink), that turn and everything after it are held locally. OS directories
+  unapproved, including one nested inside the start folder, or into a folder
+  an explicit rule skips (including via a symlink), that turn and everything
+  after it are held locally. OS directories
   (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
   `/sys`), temp folders without a git repo, and non-repo dot-directories under
   `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git
   clones inside those dot-directories or toolchain roots (such as Homebrew or
-  `~/.nvm`) trigger the cutoff only when skipped by an explicit rule.
-  Subagents are checked independently of their parent session.
+  `~/.nvm`) trigger the cutoff only when skipped by an explicit rule, so an
+  unapproved work clone kept there (for example under `/opt`) is sent with the
+  session unless a rule says Don't send. Subagents are checked on their own,
+  and the link holds both ways: a parent is cut at the turn that delegated to
+  a subagent that crossed a boundary, and a subagent started after its
+  parent's cutoff is held.
 - **Check what was saved.** `coverage` counts this machine's session files
   from the last 7 days against okWOW's receipts: complete, written to after
   sending, waiting, held for approval or project boundaries, skipped and why,
@@ -147,7 +152,11 @@ sessions going to okWOW?" for the current state.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
-  messages; a session your rules skip is never read further or sent.
+  messages; a session your rules skip is never read further or sent. To find
+  where a session crossed into another project, it then asks okWOW about each
+  other repository or folder the session's turns touched, sending that
+  folder, its repository root and its remote. Turns written while capture was
+  paused are not looked up.
   Repositories are named by their remote, with any credentials in the URL
   left out.
 - **One connection per app.** Each app signs in to okWOW once, under its own

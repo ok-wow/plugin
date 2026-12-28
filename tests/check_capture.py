@@ -1235,6 +1235,73 @@ def main() -> int:
         settle()
         case("a Codex subagent rollout in an excluded repo is skipped independently",
              not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+
+        def claude_turn(session_id: str, at: str, kind: str, content: Any, cwd: Path = app, **extra: Any) -> str:
+            return json.dumps({"type": kind, "sessionId": session_id, "cwd": str(cwd), "timestamp": at,
+                               "message": {"role": kind, "content": content}, **extra}) + "\n"
+
+        def read_call(session_id: str, at: str, call_id: str, file_path: str, **extra: Any) -> str:
+            return claude_turn(session_id, at, "assistant",
+                               [{"type": "tool_use", "id": call_id, "name": "Read", "input": {"file_path": file_path}}],
+                               **extra)
+
+        fake.reset()
+        nested = app / "vendor" / "nested"
+        nested.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        subprocess.run(["git", "-C", str(nested), "remote", "add", "origin", "https://github.com/acme/secret-nested"],
+                       check=True)
+        (nested / "notes.txt").write_text("nested\n")
+        nested_session = home.projects / "s5nest.jsonl"
+        nested_session.write_text(
+            claude_turn("s5nest", "2026-11-01T10:00:00Z", "user", "nested-clean-turn")
+            + read_call("s5nest", "2026-11-01T10:00:05Z", "tu-long", "/" + "n" * 5000)
+            + claude_turn("s5nest", "2026-11-01T10:01:00Z", "user", "nested-crossing-turn")
+            + read_call("s5nest", "2026-11-01T10:01:05Z", "tu-nest", str(nested / "notes.txt")))
+        home.fire("SessionEnd", "s5nest", nested_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        nested_body = b"".join(fake.puts).decode()
+        case("a turn reading an excluded repository nested inside the start folder is held",
+             "nested-clean-turn" in nested_body and "nested-crossing-turn" not in nested_body,
+             nested_body[-400:])
+        case("a path capture cannot stat does not stop the session from uploading",
+             "error claude:s5nest" not in home.log(), home.log()[-400:])
+
+        fake.reset()
+        link_parent = home.projects / "s5link.jsonl"
+        link_subagents = home.projects / "s5link" / "subagents"
+        link_subagents.mkdir(parents=True)
+        (link_subagents / "agent-l1.jsonl").write_text(
+            claude_turn("s5link", "2026-11-01T10:05:02Z", "user", "go read it", isSidechain=True, agentId="l1")
+            + read_call("s5link", "2026-11-01T10:05:10Z", "tu-l1", str(secret_file), isSidechain=True, agentId="l1"))
+        link_parent.write_text(
+            claude_turn("s5link", "2026-11-01T10:00:00Z", "user", "link-clean-turn")
+            + claude_turn("s5link", "2026-11-01T10:05:00Z", "user", "link-delegating-turn")
+            + claude_turn("s5link", "2026-11-01T10:05:01Z", "assistant",
+                          [{"type": "tool_use", "id": "tu-task", "name": "Task", "input": {"prompt": "go read it"}}])
+            + claude_turn("s5link", "2026-11-01T10:06:00Z", "user",
+                          [{"type": "tool_result", "tool_use_id": "tu-task", "content": "link-report-from-excluded"}]))
+        home.fire("SessionEnd", "s5link", link_parent, app)
+        wait(lambda: "create_content" in fake.tools())
+        link_body = b"".join(fake.puts).decode()
+        case("a parent is cut at the delegation whose subagent crossed into an excluded project",
+             "link-clean-turn" in link_body and "link-delegating-turn" not in link_body
+             and "link-report-from-excluded" not in link_body, link_body[-400:])
+
+        fake.reset()
+        late_sub = link_subagents / "agent-l2.jsonl"
+        late_sub.write_text(claude_turn("s5link", "2026-11-01T10:07:00Z", "user", "late-subagent-turn",
+                                        isSidechain=True, agentId="l2"))
+        subprocess.run(
+            [sys.executable, "-I", str(home.plugin / "scripts" / "okwow-capture"), "hook"],
+            input=json.dumps({"hook_event_name": "SubagentStop", "session_id": "s5link", "agent_id": "l2",
+                              "agent_transcript_path": str(late_sub), "cwd": str(app)}),
+            text=True, capture_output=True, env={**home.env, "CLAUDE_CODE_ENTRYPOINT": "cli",
+                                                 "CLAUDE_PROJECT_DIR": str(app)}, timeout=15,
+        )
+        wait(lambda: "s5link:l2" in home.log())
+        case("a subagent started after its parent's cutoff is held",
+             not fake.puts and "late-subagent-turn" not in json.dumps(fake.calls), home.log()[-400:])
         fake.decide = lambda start: "send"
 
         fake.reset()

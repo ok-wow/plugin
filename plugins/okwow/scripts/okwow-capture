@@ -1011,6 +1011,13 @@ def entry_paths(agent: str, entry: dict[str, Any], base_dir: str) -> list[str]:
 
 
 def existing_dir(raw_path: str) -> Optional[str]:
+    try:
+        return _existing_dir(raw_path)
+    except (OSError, ValueError):
+        return None
+
+
+def _existing_dir(raw_path: str) -> Optional[str]:
     expanded = os.path.expanduser(raw_path)
     if not os.path.isabs(expanded):
         return None
@@ -1041,10 +1048,16 @@ def is_soft_root(folder: str) -> bool:
     return any(path == root or path.is_relative_to(root) for root in (Path(r) for r in NON_REPO_ROOTS))
 
 
+@functools.lru_cache(maxsize=None)
+def git_top(folder: str) -> str:
+    return git(folder, "rev-parse", "--show-toplevel")
+
+
 def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     path = Path(folder)
     if path == scope_root or path.is_relative_to(scope_root):
-        return True
+        top = git_top(folder)
+        return not top or Path(os.path.realpath(top)) == scope_root
     ignored = [Path(r) for r in SYSTEM_ROOTS]
     for extra in (CONFIG_DIR, STATE_DIR, *[d for a in APPS.values() for d in a.session_dirs()]):
         with contextlib.suppress(OSError):
@@ -1052,10 +1065,10 @@ def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     if any(path == root or path.is_relative_to(root) for root in ignored):
         return True
     if is_soft_root(folder):
-        return not bool(git(folder, "rev-parse", "--show-toplevel"))
+        return not bool(git_top(folder))
     temp_roots = [Path(r) for r in TEMP_ROOTS]
     if any(path == root or path.is_relative_to(root) for root in temp_roots):
-        if path.parent == scope_root.parent or bool(git(folder, "rev-parse", "--show-toplevel")):
+        if path.parent == scope_root.parent or bool(git_top(folder)):
             return False
         return True
     return False
@@ -1098,12 +1111,15 @@ def mixed_project_cutoff(
     entries: list[dict[str, Any]],
     start: dict[str, str],
     policy_check: Callable[[dict[str, str]], bool],
+    flags: Optional[list[bool]] = None,
 ) -> tuple[Optional[int], Optional[dict[str, str]]]:
     scope_root = Path(os.path.realpath(start.get("repository_root") or start["folder"]))
     last_turn = 0
     for idx, entry in enumerate(entries):
         if is_user_turn(agent, entry):
             last_turn = idx
+        if flags and flags[idx]:
+            continue
         for raw_path in entry_paths(agent, entry, start["folder"]):
             folder = existing_dir(raw_path)
             if not folder or is_ignored_dir(folder, scope_root):
@@ -1115,6 +1131,101 @@ def mixed_project_cutoff(
             if not policy_check(other):
                 return last_turn, other
     return None, None
+
+
+def read_entries(path: Path) -> tuple[list[dict[str, Any]], int]:
+    entries = []
+    size = 0
+    with path.open("rb") as f:
+        for raw in f:
+            size += len(raw)
+            try:
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries, size
+
+
+def first_time(entries: list[dict[str, Any]]) -> Optional[datetime]:
+    return next((at for at in map(entry_time, entries) if at is not None), None)
+
+
+def turn_at(agent: str, entries: list[dict[str, Any]], at: datetime) -> int:
+    turn = 0
+    for idx, entry in enumerate(entries):
+        found = entry_time(entry)
+        if found is not None and found > at:
+            break
+        if is_user_turn(agent, entry):
+            turn = idx
+    return turn
+
+
+def linked_entries(app: "App", path: Path) -> Iterator[tuple[Path, list[dict[str, Any]]]]:
+    for linked in sorted(path.glob("*.jsonl")) if path.is_dir() else []:
+        with contextlib.suppress(CaptureError, OSError):
+            yield linked, read_entries(session_file(app, linked))[0]
+
+
+def linked_flags(
+    entries: list[dict[str, Any]], pauses: Optional[list[tuple[datetime, Optional[datetime]]]]
+) -> Optional[list[bool]]:
+    try:
+        return pause_flags(entries, pauses) if pauses else None
+    except CaptureError:
+        return None
+
+
+def delegation_cutoff(
+    app: "App",
+    entries: list[dict[str, Any]],
+    subagents: Path,
+    start: dict[str, str],
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+    skip: Optional[Path] = None,
+) -> tuple[Optional[int], Optional[dict[str, str]]]:
+    found: tuple[Optional[int], Optional[dict[str, str]]] = (None, None)
+    for linked, sub_entries in linked_entries(app, subagents):
+        if linked == skip or not sub_entries:
+            continue
+        flags = linked_flags(sub_entries, pauses)
+        cut, other = mixed_project_cutoff(app.name, sub_entries, start, policy_check, flags)
+        if cut is None:
+            continue
+        began = first_time(sub_entries)
+        turn = turn_at(app.name, entries, began) if began else 0
+        if found[0] is None or turn < found[0]:
+            found = (turn, other)
+    return found
+
+
+def parent_cutoff_time(
+    app: "App",
+    path: Path,
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+) -> tuple[Optional[datetime], Optional[dict[str, str]]]:
+    parent = path.parent.parent.with_suffix(".jsonl")
+    try:
+        entries = read_entries(session_file(app, parent))[0]
+        start = session_start(app.file_start(parent))
+    except (CaptureError, OSError):
+        return None, None
+    if not entries:
+        return None, None
+    flags = linked_flags(entries, pauses)
+    cuts = [
+        mixed_project_cutoff(app.name, entries, start, policy_check, flags),
+        delegation_cutoff(app, entries, path.parent, start, policy_check, pauses, skip=path),
+    ]
+    found = [(cut, other) for cut, other in cuts if cut is not None]
+    if not found:
+        return None, None
+    cut, other = min(found, key=lambda item: item[0])
+    return first_time(entries[cut:]) or first_time(entries), other
 
 
 class Session:
@@ -1143,19 +1254,19 @@ class Session:
         self._paused_calls: set[str] = set()
         self._paused_titles: set[str] = set()
         self.paused = False
-        entries = []
-        with path.open("rb") as f:
-            for raw in f:
-                self.source_bytes += len(raw)
-                try:
-                    entry = json.loads(raw.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(entry, dict):
-                    entries.append(entry)
+        entries, self.source_bytes = read_entries(path)
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         if start and policy_check and entries:
-            cutoff, offending = mixed_project_cutoff(app.name, entries, start, policy_check)
+            cuts = [mixed_project_cutoff(app.name, entries, start, policy_check, flags)]
+            if self.is_subagent:
+                held_from, other = parent_cutoff_time(app, path, policy_check, pauses)
+                began = first_time(entries)
+                if held_from is not None and (began is None or began >= held_from):
+                    cuts.append((0, other))
+            elif app.name == "claude":
+                cuts.append(delegation_cutoff(app, entries, path.with_suffix("") / "subagents", start, policy_check, pauses))
+            found = [(cut, other) for cut, other in cuts if cut is not None]
+            cutoff, offending = min(found, key=lambda item: item[0]) if found else (None, None)
             if cutoff is not None:
                 self.held_mixed_project = True
                 self.held_start = offending
