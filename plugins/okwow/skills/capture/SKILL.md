@@ -28,7 +28,8 @@ when no rule matches, and how many were saved.
 
 `python3 "$CAPTURE" coverage [--days N] [--json]` counts this machine's session
 files against okWOW's receipts offline and prints counts and latency only,
-never paths, ids or content.
+never paths, ids or content. `--days` is at most 30, the days capture remembers
+a session.
 
 ## Connect
 

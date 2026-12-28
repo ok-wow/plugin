@@ -128,8 +128,8 @@ sessions going to okWOW?" for the current state.
   upload, and okWOW drops them again on import.
 - **Check what was saved.** `coverage` counts this machine's session files
   from the last 7 days against okWOW's receipts: complete, written to after
-  sending, waiting, skipped and why, and unknown. It works offline and prints
-  counts only, never paths, ids or content.
+  sending, waiting, skipped and why, and unknown. `--days` looks back up to
+  30 days. It works offline and prints counts only, never paths, ids or content.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's

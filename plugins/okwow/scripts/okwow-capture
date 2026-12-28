@@ -1162,6 +1162,12 @@ class App:
     session_env: tuple[str, ...] = ()
     folder_env: tuple[str, ...] = ()
 
+    def file_id(self, path: Path) -> str:
+        # EXTERNAL(Codex): a rollout file is named rollout-<time>-<thread id>.jsonl, and
+        # hooks report the thread id
+        found = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", path.stem)
+        return found.group(0) if self.name == "codex" and found else path.stem
+
     def owns_file(self, path: Path) -> bool:
         real = Path(os.path.realpath(path))
         roots = [Path(os.path.realpath(r)) for r in self.session_dirs()]
@@ -1278,7 +1284,7 @@ def upload(
         sys.stdout.buffer.write(session.payload())
         return None
     path = session_file(app, path)
-    key = key or session_key(app, path.stem)
+    key = key or session_key(app, app.file_id(path))
     if not (state()["sessions"].get(key) or {}).get("eligible_at"):
         note(key, app, path, eligible_at=time.time())
     start = start or session_start(app.file_start(path))
@@ -1294,7 +1300,7 @@ def upload(
     session = Session(app, path, read_pauses(settings))
     if session.paused and not (session.id and session.first_prompt):
         log(f"skip {key}: written while capture was paused")
-        mark(key, app, path, start=start, skipped="skip")
+        mark(key, app, path, start=start, skipped="skip", skip_reason="paused", eligible_at=None)
         return None
     if not session.id:
         raise CaptureError(f"{path} has no session id")
@@ -1827,20 +1833,31 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
     if record is None:
         return "unseen"
     receipt = record.get("receipt")
-    if receipt:
-        if receipt.get("source_bytes", 0) >= size:
-            return "complete"
-        return "late_pending" if now - modified < idle else "late"
+    if receipt and receipt.get("source_bytes", 0) >= size:
+        return "complete"
     if record.get("eligible_at"):
         return "stalled"
-    if record.get("skipped"):
+    if record.get("skipped") and (not receipt or handled(record, modified)):
         return f"excluded_{record.get('skip_reason')}" if record.get("skip_reason") in ("paused", "rule", "default") \
             else "excluded_unrecorded"
+    if receipt:
+        return "late_pending" if now - modified < idle else "late"
     if record.get("chat"):
         return "legacy"
     if not record.get("start"):
         return "unknown_scope"
     return "pending" if now - modified < idle else "overdue"
+
+
+def record_time(record: dict[str, Any]) -> float:
+    return max(record.get("handled_at", 0), record.get("seen_at", 0), (record.get("receipt") or {}).get("at", 0))
+
+
+def coverage_days(value: str) -> float:
+    days = float(value)
+    if not 0 < days <= FORGET_DAYS:
+        raise argparse.ArgumentTypeError(f"must be more than 0 and at most {FORGET_DAYS}, the days capture remembers")
+    return days
 
 
 def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
@@ -1850,7 +1867,9 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
     records: dict[str, dict[str, Any]] = {}
     for record in state()["sessions"].values():
         with contextlib.suppress(OSError, ValueError):
-            records[os.path.realpath(record.get("path", ""))] = record
+            real = os.path.realpath(record.get("path", ""))
+            if real not in records or record_time(record) >= record_time(records[real]):
+                records[real] = record
     report: dict[str, Any] = {"days": days, "agents": {}}
     for app in APPS.values():
         counts: Counter[str] = Counter()
@@ -1882,7 +1901,7 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
                 ids[session.id] += 1
                 counts[coverage_state(records.get(real), info.st_size, info.st_mtime, now, idle)] += 1
         sent: list[dict[str, Any]] = [
-            r["receipt"] for r in state()["sessions"].values()
+            r["receipt"] for r in records.values()
             if r.get("harness") == app.name and isinstance(r.get("receipt"), dict) and r["receipt"].get("at", 0) >= since
         ]
         missing = sum(
@@ -2043,7 +2062,8 @@ def main() -> None:
     sub.add_parser("status", help="show where sessions go and what was sent").set_defaults(run=command_status)
     p = sub.add_parser("coverage", help="count this machine's sessions against okWOW's receipts, offline; "
                                         "prints counts only, no paths, ids or content")
-    p.add_argument("--days", type=float, default=7, help="look at sessions written in this many days (default 7)")
+    p.add_argument("--days", type=coverage_days, default=7,
+                   help=f"look at sessions written in this many days, at most {FORGET_DAYS} (default 7)")
     p.add_argument("--json", action="store_true", help="print the counts as JSON")
     p.set_defaults(run=command_coverage)
     p = sub.add_parser("start", help="print where this session started, as okWOW's capture rules match it "

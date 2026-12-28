@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -79,6 +80,7 @@ class Fake:
         self.refresh_ok = True
         self.sse = False
         self.puts: list[bytes] = []
+        self.put_status = 200
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -253,7 +255,7 @@ class Fake:
 
             def do_PUT(self) -> None:  # noqa: N802
                 fake.puts.append(self.body())
-                self.reply(200, {})
+                self.reply(fake.put_status, {})
 
         return Handler
 
@@ -462,6 +464,10 @@ class Home:
     def state(self) -> dict[str, Any]:
         path = self.dir / ".local" / "state" / "okwow" / "capture-state.json"
         return json.loads(path.read_text()) if path.exists() else {}
+
+    def coverage_states(self, agent: str = "Claude Code") -> Counter[str]:
+        done = self.capture("coverage", "--json")
+        return Counter(json.loads(done.stdout or "{}").get("agents", {}).get(agent, {}).get("states", {}))
 
     def token(self, agent: str = "claude") -> Path:
         return self.config / f"capture-token-{agent}.json"
@@ -826,6 +832,7 @@ def main() -> int:
              and "error claude:s4" not in home.log(), home.log()[-600:])
 
         fake.reset()
+        states_before = home.coverage_states()
         fake.decide = lambda start: "skip"
         fake.reason = "paused"
         home.fire("SessionEnd", "s5", home.session("s5", app), app)
@@ -885,6 +892,34 @@ def main() -> int:
              "summary-restating-the-pause" not in sent, body[-600:])
 
         fake.reset()
+        codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
+        with codex_paused.open("w") as f:
+            f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T11:05:00Z",
+                                "payload": {"id": "c5p", "cwd": str(app)}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:05:01Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-during-pause"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:59:59Z",
+                                "payload": {"type": "function_call", "call_id": "fc-pause-env",
+                                            "name": "exec_command", "arguments": json.dumps({"cmd": "cat .env"})}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:01Z",
+                                "payload": {"type": "function_call_output", "call_id": "fc-pause-env",
+                                            "output": "CODEX_ENV_VALUE=never-upload-codex-paused-call"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:05Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-after-pause"}]}}) + "\n")
+        home.fire("SessionEnd", "c5p", codex_paused, app, app="codex")
+        wait(lambda: "create_content" in fake.tools())
+        codex_body = b"".join(fake.puts).decode()
+        codex_sent = json.dumps([c["arguments"] for c in fake.calls]) + codex_body
+        case("a Codex session started during a pause still uploads post-pause turns and drops paused call outputs",
+             call(fake, "create_content").get("session", {}).get("id") == "c5p"
+             and "codex-after-pause" in codex_body
+             and "codex-during-pause" not in codex_sent
+             and "never-upload-codex-paused-call" not in codex_sent,
+             codex_body[-600:])
+
+        fake.reset()
         wholly = home.projects / "s5w.jsonl"
         with wholly.open("w") as f:
             for kind in ("user", "assistant"):
@@ -917,35 +952,38 @@ def main() -> int:
              "summary-after-an-old-pause" in old_body
              and call(fake, "create_content").get("title") == "title-after-an-old-pause",
              old_body[-600:])
+        fake.pauses = []
 
         fake.reset()
-        codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
-        with codex_paused.open("w") as f:
-            f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T11:05:00Z",
-                                "payload": {"id": "c5p", "cwd": str(app)}}) + "\n")
-            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:05:01Z",
-                                "payload": {"type": "message", "role": "user",
-                                            "content": [{"type": "input_text", "text": "codex-during-pause"}]}}) + "\n")
-            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:59:59Z",
-                                "payload": {"type": "function_call", "call_id": "fc-pause-env",
-                                            "name": "exec_command", "arguments": json.dumps({"cmd": "cat .env"})}}) + "\n")
-            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:01Z",
-                                "payload": {"type": "function_call_output", "call_id": "fc-pause-env",
-                                            "output": "CODEX_ENV_VALUE=never-upload-codex-paused-call"}}) + "\n")
-            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:05Z",
-                                "payload": {"type": "message", "role": "user",
-                                            "content": [{"type": "input_text", "text": "codex-after-pause"}]}}) + "\n")
-        home.fire("SessionEnd", "c5p", codex_paused, app, app="codex")
+        regrown = home.session("s5r", app)
+        home.fire("SessionEnd", "s5r", regrown, app)
         wait(lambda: "create_content" in fake.tools())
-        codex_body = b"".join(fake.puts).decode()
-        codex_sent = json.dumps([c["arguments"] for c in fake.calls]) + codex_body
-        case("a Codex session started during a pause still uploads post-pause turns and drops paused call outputs",
-             call(fake, "create_content").get("session", {}).get("id") == "c5p"
-             and "codex-after-pause" in codex_body
-             and "codex-during-pause" not in codex_sent
-             and "never-upload-codex-paused-call" not in codex_sent,
-             codex_body[-600:])
-        fake.pauses = []
+        with regrown.open("a") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5r", "cwd": str(app), "timestamp": "2026-11-01T13:00:00Z",
+                                "message": {"role": "user", "content": "written after sending"}}) + "\n")
+        fake.decide = lambda start: "skip"
+        fake.reset()
+        home.fire("SessionEnd", "s5r", regrown, app)
+        wait(lambda: "skip claude:s5r" in home.log())
+        fake.decide = lambda start: "send"
+
+        fake.reset()
+        failing = home.session("s5f", app)
+        home.fire("SessionEnd", "s5f", failing, app)
+        wait(lambda: "create_content" in fake.tools())
+        with failing.open("a") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s5f", "cwd": str(app), "timestamp": "2026-11-01T13:00:00Z",
+                                "message": {"role": "user", "content": "written after sending"}}) + "\n")
+        fake.put_status = 500
+        fake.reset()
+        home.fire("SessionEnd", "s5f", failing, app)
+        wait(lambda: "error claude:s5f" in home.log())
+        fake.put_status = 200
+        grown = home.coverage_states() - states_before
+        case("coverage counts what upload recorded: paused skips, a rule skip after a receipt, a failed re-upload",
+             grown["excluded_paused"] == 2 and grown["excluded_rule"] == 1 and grown["stalled"] == 1
+             and not grown["late"],
+             dict(grown))
 
         fake.reset()
         fake.space = None
