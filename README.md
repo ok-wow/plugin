@@ -138,7 +138,9 @@ sessions going to okWOW?" for the current state.
   them. If a turn crosses into another git repository that is excluded or
   unapproved, including one nested inside the start folder, or into a folder
   an explicit rule skips (including via a symlink), that turn and everything
-  after it are held locally. OS directories
+  after it are held locally. A git submodule of the approved repository stays
+  in scope, because its superproject is that repository; a plain nested clone
+  is still looked up. OS directories
   (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
   `/sys`), temp folders without a git repo, and non-repo dot-directories under
   `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git

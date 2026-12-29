@@ -1272,6 +1272,30 @@ def main() -> int:
              "error claude:s5nest" not in home.log(), home.log()[-400:])
 
         fake.reset()
+        submodule_src = home.repo("sub-lib", "https://github.com/acme/lib")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run([*git, "-C", str(submodule_src), "commit", "-q", "--allow-empty", "-m", "lib"], check=True)
+        subprocess.run([*git, "-C", str(app), "commit", "-q", "--allow-empty", "-m", "app"], check=True)
+        subprocess.run(
+            [*git, "-C", str(app), "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+             str(submodule_src), "vendor/lib"],
+            check=True,
+        )
+        submodule_file = app / "vendor" / "lib" / "notes.txt"
+        submodule_file.write_text("submodule\n")
+        submodule_session = home.projects / "s5subm.jsonl"
+        submodule_session.write_text(
+            claude_turn("s5subm", "2026-11-01T10:00:00Z", "user", "submodule-clean-turn")
+            + read_call("s5subm", "2026-11-01T10:00:05Z", "tu-subm", str(submodule_file))
+            + claude_turn("s5subm", "2026-11-01T10:01:00Z", "user", "after-submodule-read"))
+        home.fire("SessionEnd", "s5subm", submodule_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        submodule_body = b"".join(fake.puts).decode()
+        case("a turn reading a submodule of the approved repository stays in scope",
+             "submodule-clean-turn" in submodule_body and "after-submodule-read" in submodule_body,
+             submodule_body[-400:])
+
+        fake.reset()
         link_parent = home.projects / "s5link.jsonl"
         link_subagents = home.projects / "s5link" / "subagents"
         link_subagents.mkdir(parents=True)

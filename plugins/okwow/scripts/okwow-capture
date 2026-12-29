@@ -1053,11 +1053,26 @@ def git_top(folder: str) -> str:
     return git(folder, "rev-parse", "--show-toplevel")
 
 
+@functools.lru_cache(maxsize=None)
+def git_superproject(folder: str) -> str:
+    return git(folder, "rev-parse", "--show-superproject-working-tree")
+
+
+def in_scope_repo(folder: str, scope_root: Path) -> bool:
+    top = git_top(folder)
+    if not top or Path(os.path.realpath(top)) == scope_root:
+        return True
+    superproject = git_superproject(folder)
+    if not superproject:
+        return False
+    real_super = Path(os.path.realpath(superproject))
+    return real_super == scope_root or real_super.is_relative_to(scope_root)
+
+
 def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     path = Path(folder)
     if path == scope_root or path.is_relative_to(scope_root):
-        top = git_top(folder)
-        return not top or Path(os.path.realpath(top)) == scope_root
+        return in_scope_repo(folder, scope_root)
     ignored = [Path(r) for r in SYSTEM_ROOTS]
     for extra in (CONFIG_DIR, STATE_DIR, *[d for a in APPS.values() for d in a.session_dirs()]):
         with contextlib.suppress(OSError):
@@ -1202,6 +1217,57 @@ def delegation_cutoff(
     return found
 
 
+_PARENT_SCANS: dict[tuple[str, int, int], Optional[tuple[
+    list[dict[str, Any]],
+    tuple[Optional[int], Optional[dict[str, str]]],
+    list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]],
+]]] = {}
+
+
+def parent_scan(
+    app: "App",
+    parent: Path,
+    subagents: Path,
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+) -> Optional[tuple[
+    list[dict[str, Any]],
+    tuple[Optional[int], Optional[dict[str, str]]],
+    list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]],
+]]:
+    try:
+        key = (str(parent), parent.stat().st_mtime_ns, subagents.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key in _PARENT_SCANS:
+        return _PARENT_SCANS[key]
+    try:
+        entries = read_entries(session_file(app, parent))[0]
+        start = session_start(app.file_start(parent))
+    except (CaptureError, OSError):
+        _PARENT_SCANS[key] = None
+        return None
+    if not entries:
+        _PARENT_SCANS[key] = None
+        return None
+    flags = linked_flags(entries, pauses)
+    parent_cut = mixed_project_cutoff(app.name, entries, start, policy_check, flags)
+    siblings: list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]] = []
+    for linked, sub_entries in linked_entries(app, subagents):
+        if not sub_entries:
+            continue
+        cut, other = mixed_project_cutoff(
+            app.name, sub_entries, start, policy_check, linked_flags(sub_entries, pauses)
+        )
+        if cut is None:
+            continue
+        began = first_time(sub_entries)
+        siblings.append((linked, began, other))
+    found = (entries, parent_cut, siblings)
+    _PARENT_SCANS[key] = found
+    return found
+
+
 def parent_cutoff_time(
     app: "App",
     path: Path,
@@ -1209,18 +1275,16 @@ def parent_cutoff_time(
     pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
 ) -> tuple[Optional[datetime], Optional[dict[str, str]]]:
     parent = path.parent.parent.with_suffix(".jsonl")
-    try:
-        entries = read_entries(session_file(app, parent))[0]
-        start = session_start(app.file_start(parent))
-    except (CaptureError, OSError):
+    scanned = parent_scan(app, parent, path.parent, policy_check, pauses)
+    if scanned is None:
         return None, None
-    if not entries:
-        return None, None
-    flags = linked_flags(entries, pauses)
-    cuts = [
-        mixed_project_cutoff(app.name, entries, start, policy_check, flags),
-        delegation_cutoff(app, entries, path.parent, start, policy_check, pauses, skip=path),
-    ]
+    entries, parent_cut, siblings = scanned
+    cuts = [parent_cut]
+    for linked, began, other in siblings:
+        if linked == path:
+            continue
+        turn = turn_at(app.name, entries, began) if began else 0
+        cuts.append((turn, other))
     found = [(cut, other) for cut, other in cuts if cut is not None]
     if not found:
         return None, None
@@ -1696,6 +1760,7 @@ def sweep(idle_minutes: Optional[float] = None, only: Optional[str] = None) -> N
 # _sweep, watch, memory_block, command_mcp and login's callback, so that catching every
 # error there reads as the rule: log it, never fail the user's session or the next upload
 def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
+    _PARENT_SCANS.clear()
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
     still_unapproved: set[str] = set()
     held_checked: dict[tuple[str, str], bool] = {}
