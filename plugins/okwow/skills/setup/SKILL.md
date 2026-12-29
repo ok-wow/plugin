@@ -154,9 +154,9 @@ app needs a setting for that, tell the user which one.
 >    access, without a decision from a person. Skip any task that would send,
 >    post or publish anything as me (email, chat messages, comments, invites),
 >    spend money or delete anything, and any task you are unsure about.
-> 3. For each one: `start` it, keep its `todos` current, do the work, and
->    `complete` it with a full report. If it turns out to need a person, block
->    it with exactly what they must do, and move on.
+> 3. For each one: claim it with `start_task`, keep its `todos` current, do the
+>    work, and close it with `complete_task` and a full report. If it turns out
+>    to need a person, block it with exactly what they must do, and move on.
 > 4. End with the tasks you completed, blocked and skipped, and why.
 
 To change or stop the check later, the user edits or deletes that recurring

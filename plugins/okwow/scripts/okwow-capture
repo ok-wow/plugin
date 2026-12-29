@@ -161,6 +161,14 @@ def server() -> str:
     return checked_server(config().get("server") or plugin_server())
 
 
+def with_every_toolset(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if any(key == "toolsets" for key, _ in query):
+        return url
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode([*query, ("toolsets", "all")])))
+
+
 def checked_server(url: str) -> str:
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -578,7 +586,7 @@ class MCP:
             self._send("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "okwow-capture", "version": "0.1.53"},
+                "clientInfo": {"name": "okwow-capture", "version": "0.1.54"},
             })
             self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
@@ -593,7 +601,7 @@ class MCP:
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         status, response_headers, body = fetch(
-            "POST", self.server, json.dumps(message).encode(), headers, timeout=self.timeout
+            "POST", with_every_toolset(self.server), json.dumps(message).encode(), headers, timeout=self.timeout
         )
         if status == 401 and retry:
             access_token(self.agent, self.server, refused=token)

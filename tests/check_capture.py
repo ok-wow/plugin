@@ -196,7 +196,9 @@ class Fake:
                     return self.reply(401, {})
                 message = json.loads(raw)
                 session = self.headers.get("Mcp-Session-Id")
-                fake.requests.append({"method": message.get("method"), "token": token, "session": session})
+                query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+                fake.requests.append({"method": message.get("method"), "token": token, "session": session,
+                                      "query": query})
                 if "id" not in message:
                     return self.reply(202)
                 if message["method"] == "initialize":
@@ -330,6 +332,8 @@ def round_trip_error(fake: Fake, replies: dict[str, Any], agent: str) -> str:
         return f"requests: {methods}"
     if [r["session"] for r in fake.requests] != [None, "mcp-1", "mcp-1", "mcp-1"]:
         return f"Mcp-Session-Id: {[r['session'] for r in fake.requests]}"
+    if any(r["query"] != {"toolsets": "all"} for r in fake.requests):
+        return f"server URL query: {[r['query'] for r in fake.requests]}"
     if {fake.client(r["token"]) for r in fake.requests} != {agent}:
         return f"signed in as {sorted({fake.client(r['token']) for r in fake.requests})}"
     return ""
@@ -1593,6 +1597,9 @@ def main() -> int:
         case("headless: staging's api host maps to staging.app.okwow.ai",
              mapped("https://staging.api.okwow.ai/mcp") == "https://staging.app.okwow.ai/mcp-login/code",
              mapped("https://staging.api.okwow.ai/mcp"))
+        narrowed = "https://api.okwow.ai/mcp?toolsets=knowledge"
+        case("a server URL that already names its toolsets is sent unchanged",
+             module.with_every_toolset(narrowed) == narrowed, module.with_every_toolset(narrowed))
         unmapped = [mapped(u) for u in ("http://127.0.0.1:9/mcp", "https://okwow.ai/mcp", "https://mcp.okwow.ai/mcp")]
         case("headless: a host that does not fit is refused without --redirect-uri",
              all(u.startswith("refused:") and "--redirect-uri" in u for u in unmapped), unmapped)
