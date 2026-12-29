@@ -3,8 +3,8 @@
 A task is a to-do on a space's board. An agent works one in this order: find
 it, claim it, keep its checklist current, then complete it, drop it or ask a
 person. `start_task` claims one, `update_task` changes it and `complete_task`
-closes it; each needs the editor role in the task's space. Creating, finding, claiming, updating and finishing a
-task work in either mode.
+closes it; each needs the editor role in the task's space. Creating, finding,
+claiming, updating and finishing a task work in either mode.
 
 ## Your session
 
@@ -88,6 +88,6 @@ what happened.
 
 ## Other changes
 
-`update_task` with action `assign` takes an `owner`, never a bare name: find the person with
-`search_entities`. Assign work to someone else only when the user asks.
+`update_task` with action `assign` takes an `owner`, never a bare name: find
+the person with `search_entities`. Assign work to someone else only when the user asks.
 Action `set_due` takes `due_at`; leave `due_at` out to clear it.
