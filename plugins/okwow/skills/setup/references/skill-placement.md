@@ -86,7 +86,9 @@ These are **ambiguous**; ask:
 A skill with a **secret** is "kept local: holds a secret". Offer to write a
 copy with the secret removed to a new file outside any skills folder (a
 temporary folder), show the user what you removed (never the value), run the
-step 2 secret check on the copy, and place that copy instead.
+step 2 secret check on the copy, and place that copy instead. After the
+copy is placed (or if the user drops the row), delete it; if the delete
+fails, name its path in the step 7 recap.
 
 ## 4. Check before moving
 
@@ -106,6 +108,11 @@ step 2 secret check on the copy, and place that copy instead.
   connection holds one mode, so do the writes in two passes and ask before
   each switch, or leave the rows the current mode cannot do as proposals.
   Never switch on your own.
+- **Staging space**: a new organization skill passes through a space (step
+  6), so it needs one where the user holds the editor role or higher in
+  `list_spaces`. If there is none (no editor role in any space, or the
+  organization has no spaces), mark the row "blocked: no space to stage
+  in", keep the skill local, and report it in the recap.
 
 ## 5. Show the plan and get approvals
 
@@ -176,4 +183,6 @@ text. Every write in step 6 checks against that snapshot.
 
 Per place: which skills went in or moved there, each with its `url`. What
 stayed or was skipped, what the user kept local or dropped (including skills
-kept local for a secret), and anything refused with its reason.
+kept local for a secret), rows blocked for want of a staging space, and
+anything refused with its reason. Name any cleaned copy you could not
+delete, with its path.
