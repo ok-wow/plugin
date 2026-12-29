@@ -1366,7 +1366,7 @@ class Session:
                 ):
                     raise CaptureError("capture was paused at some point and a Vibe turn carries no time")
                 began = entry_time(entry)
-                if entry.get("_end_open") and began and any(end is None or end > began for _, end in pauses):
+                if entry.get("_end_open") and began and any(start > began for start, _ in pauses):
                     raise CaptureError(
                         "capture was paused after a Vibe turn began, and the turn has no recorded end; "
                         "upload it once the session has ended"
@@ -1707,9 +1707,14 @@ def vibe_unified(folder: Path) -> list[Any]:
                 if later in turn_spans:
                     next_start[tid] = turn_spans[later][0]
                     break
-        meta_end: Optional[str] = None
-        with contextlib.suppress(CaptureError):
-            meta_end = vibe_iso(vibe_meta(folder).get("end_time"))
+        latest_id = ordered_turns[-1] if ordered_turns else None
+        latest_completed = False
+        with contextlib.suppress(CaptureError, KeyError, TypeError, AttributeError):
+            snap = vibe_json(folder, f"generations/{generation}/projection-state.json").get("snapshot")
+            latest = snap.get("latestTurn") if isinstance(snap, dict) else None
+            if isinstance(latest, dict) and isinstance(latest.get("id"), str):
+                latest_id = latest["id"]
+                latest_completed = vibe_iso(latest.get("completedAt")) is not None
         stamped: list[Any] = []
         for item in items:
             if isinstance(item, dict) and not item.get("timestamp"):
@@ -1717,7 +1722,10 @@ def vibe_unified(folder: Path) -> list[Any]:
                 span = turn_spans.get(tid)
                 if span:
                     start_iso, end_iso = span
-                    end_iso = end_iso or next_start.get(tid) or meta_end
+                    if tid == latest_id and not latest_completed:
+                        end_iso = None
+                    else:
+                        end_iso = end_iso or next_start.get(tid)
                     updated = {**item, "timestamp": start_iso}
                     if end_iso:
                         updated["_end_timestamp"] = end_iso
@@ -1759,10 +1767,13 @@ def vibe_legacy(folder: Path) -> Iterator[dict[str, Any]]:
                     raise CaptureError(f"{folder} is in a Vibe session format capture does not know")
                 function = call.get("function") if isinstance(call.get("function"), dict) else {}
                 arguments = function.get("arguments") or ""
-                try:
-                    parsed = {"type": "json", "value": json.loads(arguments)}
-                except ValueError:
-                    parsed = {"type": "invalid_json", "raw": arguments}
+                if isinstance(arguments, dict):
+                    parsed = {"type": "json", "value": arguments}
+                else:
+                    try:
+                        parsed = {"type": "json", "value": json.loads(arguments)}
+                    except (ValueError, TypeError):
+                        parsed = {"type": "invalid_json", "raw": arguments}
                 content.append({"type": "tool_call", "id": call.get("id"), "name": function.get("name"),
                                 "arguments": parsed})
         elif role == "tool":

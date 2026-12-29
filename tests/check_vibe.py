@@ -157,6 +157,22 @@ def main() -> int:
         check("a legacy tool_result that is not an object is read without a traceback",
               "Traceback" not in sent.stderr, sent.stderr)
 
+        dict_args = sessions / "session_dict_args"
+        write(dict_args / "meta.json", {"session_id": dict_args.name, "environment": {"working_directory": "/tmp"}})
+        write(dict_args / "messages.jsonl", "".join(json.dumps(m) + "\n" for m in [
+            {"role": "user", "content": "list files", "timestamp": "2026-11-01T10:00:00Z"},
+            {"role": "assistant", "content": "running", "timestamp": "2026-11-01T10:00:05Z", "tool_calls": [
+                {"id": "c1", "function": {"name": "bash", "arguments": {"command": "ls"}}},
+            ]},
+        ]))
+        sent = export(dict_args)
+        lines = [json.loads(line) for line in sent.stdout.splitlines()] if sent.returncode == 0 else []
+        check("legacy tool arguments stored as an object export without a traceback",
+              sent.returncode == 0 and "Traceback" not in sent.stderr
+              and len(lines) == 2
+              and lines[1]["message"]["content"][-1]["arguments"] == {"type": "json", "value": {"command": "ls"}},
+              sent.stderr or lines)
+
         unified(sessions / "unified" / "compacted", compactions=1)
         sent = export(sessions / "unified" / "compacted")
         check("a compacted unified session is refused",
@@ -230,9 +246,45 @@ def main() -> int:
             refused_open = True
         check("with a pause after a Vibe turn began, a turn with no recorded end fails closed", refused_open)
 
+        ended_at_start = sessions / "unified" / "end-time-equals-start"
+        unified(ended_at_start, extra_meta={"end_time": "2026-11-01T11:00:00Z"})
+        try:
+            mod.Session(mod.APPS["vibe"], ended_at_start, pauses=later_pause)
+            refused_meta_end = False
+        except mod.CaptureError:
+            refused_meta_end = True
+        check("meta.json end_time equal to the latest turn start does not close that turn",
+              refused_meta_end)
+
+        earlier_pause_open = sessions / "unified" / "pause-before-open-turn"
+        unified(earlier_pause_open)
+        write(earlier_pause_open / "history-index" / f"{SEALED}.json", {
+            "entries": [["e1", "message", None, "turn-0", TURN0_MS, TURN0_MS + 300000, "completed"]]
+        })
+        pause_before_open = [(datetime(2026, 11, 1, 10, 50, tzinfo=timezone.utc),
+                              datetime(2026, 11, 1, 11, 30, tzinfo=timezone.utc))]
+        earlier_lines = []
+        try:
+            earlier_sess = mod.Session(mod.APPS["vibe"], earlier_pause_open, pauses=pause_before_open)
+            earlier_lines = earlier_sess.lines
+            kept_earlier = (
+                len(earlier_lines) == 3
+                and "follow up" not in "".join(earlier_lines)
+                and "use " in earlier_lines[0]
+            )
+        except mod.CaptureError:
+            kept_earlier = False
+        check("an open turn that began during a pause is dropped, and earlier turns still export",
+              kept_earlier, earlier_lines or "refused")
+
+        finished_title = sessions / "unified" / "finished-title"
+        unified(finished_title, extra_meta={"title": "paused-first-prompt-leak"})
+        write(finished_title / "generations/01/projection-state.json", {
+            "snapshot": {"latestTurn": {"id": "turn-1", "startedAt": TURN1_MS, "completedAt": TURN1_MS + 600000}}
+        })
         clean_pause = [(datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
                         datetime(2026, 11, 1, 13, 0, tzinfo=timezone.utc))]
-        clean_sess = mod.Session(mod.APPS["vibe"], paused_title, pauses=clean_pause)
+        clean_sess = mod.Session(mod.APPS["vibe"], finished_title, pauses=clean_pause)
         check("meta.json title is kept when no turn is paused or held",
               clean_sess.title == "paused-first-prompt-leak", clean_sess.title)
     return 1 if failures else 0
