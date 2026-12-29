@@ -76,11 +76,13 @@ To stop one app on this computer only, run its `login` command with
 `python3 "$CAPTURE" upload <session file>`, where the session file is the one
 your app keeps for the session. Add `--dry-run` to inspect the locally redacted
 session offline (server pause windows are applied only during upload). It
-refuses a session last written more than 30 days ago; send that one as an
-older session, below. A session the user deleted in okWOW is refused for good;
-say so and do not retry it.
+refuses a session last written more than 30 days ago. For Claude Code and
+Codex, use the older session instructions below. If the user deleted a session
+in okWOW, explain that the deletion is permanent and do not retry it.
 
-Mistral Vibe sessions are sent only this way, with no hooks. Sign in once with
+Mistral Vibe sessions are sent only this way, with no hooks. If the newest
+file in the folder is over 30 days old, only local export with `--dry-run`
+is available. Sign in once with
 `python3 "$CAPTURE" login --agent vibe`, then pass the session's folder, under
 `~/.vibe/logs/session`, and `--harness vibe`. With `--dry-run`, standard output
 is the session as one JSONL file. Subagent sessions and compacted sessions are

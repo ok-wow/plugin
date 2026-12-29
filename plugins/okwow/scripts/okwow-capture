@@ -3027,13 +3027,21 @@ def command_upload(args: argparse.Namespace) -> None:
     if app is None:
         raise CaptureError(f"{path} is not in any supported app's session folders; name the app with --harness")
     if not args.dry_run:
-        days = (time.time() - session_file(app, path).stat().st_mtime) / 86400
-        if days > FORGET_DAYS:
-            raise CaptureError(
-                f"{path} was last written {int(days)} days ago, before automatic capture's {FORGET_DAYS} days; "
-                "send an older Claude Code or Codex session with `okwow-capture history`, which asks for its "
-                "project and UTC dates"
+        source = session_file(app, path)
+        if app.folder_sessions:
+            newest = folder_newest_mtime(source)
+            if newest is None:
+                raise CaptureError(f"Cannot determine when {path} was last written")
+            modified = newest.timestamp()
+        else:
+            modified = source.stat().st_mtime
+        if time.time() - modified > FORGET_DAYS * 86400:
+            advice = (
+                "Older Vibe sessions cannot be uploaded. Use --dry-run to inspect the export locally."
+                if app.folder_sessions else
+                "Use `okwow-capture history` with the project and UTC dates."
             )
+            raise CaptureError(f"{path} was last written more than {FORGET_DAYS} days ago. {advice}")
     receipt = upload(app, path, dry_run=args.dry_run)
     if receipt:
         print(f"Saved: {receipt.get('url') or receipt.get('id')}")

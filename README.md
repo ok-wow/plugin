@@ -180,10 +180,11 @@ sessions going to okWOW?" for the current state.
   directory or more than one session id, or is or holds a subagent. Pauses
   apply as in automatic capture, and a title set between dated lines is kept.
   `okwow-capture upload` refuses a session last written more than 30 days
-  ago, the days automatic capture remembers, and points to `history`.
+  ago. Use `history` for older Claude Code and Codex sessions.
 - **Mistral Vibe, by hand.** Vibe sessions are not captured or retried
   automatically. `okwow-capture upload --harness vibe <session folder>` sends
-  one; add `--dry-run` to write it out as one JSONL file instead. Exported
+  one if a file in the folder changed within 30 days. Older sessions can
+  still be exported locally as JSONL with `--dry-run`. Exported
   unified sessions carry per-turn timestamps and drop any turn whose span
   overlaps a pause window. `meta.json` `end_time` is not a turn end. The
   latest turn stays open unless `latestTurn.completedAt` is set. A turn with

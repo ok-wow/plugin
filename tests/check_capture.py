@@ -1672,6 +1672,7 @@ def main() -> int:
         write_vibe(vibe_clean, app, f"Vibe {secrets['gh']}", [
             ("t0", 1793529000000, 1793529300000, [{"role": "user", "content": [{"type": "text", "text": "vibe-clean-only"}]}]),
         ])
+        os.utime(vibe_clean, (month_ago, month_ago))
         vibe_clean_up = home.capture("upload", "--harness", "vibe", str(vibe_clean))
         vibe_clean_sent = json.dumps([c["arguments"] for c in fake.calls]) + b"".join(fake.puts).decode()
         case("a clean Vibe upload keeps its redacted meta title",
@@ -1679,6 +1680,16 @@ def main() -> int:
              and "[REDACTED" in (call(fake, "create_content").get("title") or "")
              and secrets["gh"] not in vibe_clean_sent,
              {"rc": vibe_clean_up.returncode, "create": call(fake, "create_content")})
+
+        fake.reset()
+        for entry in vibe_clean.rglob("*"):
+            if entry.is_file():
+                os.utime(entry, (month_ago, month_ago))
+        os.utime(vibe_clean, None)
+        stale_vibe = home.capture("upload", "--harness", "vibe", str(vibe_clean))
+        case("old Vibe files stay local even when their folder is recent",
+             stale_vibe.returncode != 0 and not fake.calls and "30 days" in stale_vibe.stderr
+             and "okwow-capture history" not in stale_vibe.stderr, stale_vibe.stderr)
 
         fake.reset()
         vibe_mixed = vibe_root / "v5m"
