@@ -300,11 +300,12 @@ def main() -> int:
         for root, _dirs, files in os.walk(unreadable_open):
             for name in files:
                 os.utime(os.path.join(root, name), (stale_mtime, stale_mtime))
-        blocked = unreadable_open / "blocked"
-        blocked.mkdir()
-        (blocked / "note").write_text("x")
-        os.utime(blocked / "note", (stale_mtime, stale_mtime))
-        blocked.chmod(0)
+        real_walk = mod.os.walk
+
+        def failing_walk(*_args, **_kwargs):
+            raise PermissionError("unreadable")
+
+        mod.os.walk = failing_walk
         try:
             try:
                 mod.Session(mod.APPS["vibe"], unreadable_open, pauses=next_day_pause)
@@ -312,7 +313,7 @@ def main() -> int:
             except mod.CaptureError:
                 refused_unreadable = True
         finally:
-            blocked.chmod(0o755)
+            mod.os.walk = real_walk
         check("an unreadable session subfolder refuses an open Vibe turn instead of using a stale mtime",
               refused_unreadable)
 
