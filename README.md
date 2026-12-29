@@ -157,6 +157,15 @@ sessions going to okWOW?" for the current state.
   sending, waiting, held for approval or project boundaries, skipped and why,
   and unknown. `--days` looks back up to 30 days. It works offline and prints
   counts only, never paths, ids or content.
+- **Mistral Vibe, by hand.** Vibe sessions are not captured or retried
+  automatically. `okwow-capture upload --harness vibe <session folder>` sends
+  one; add `--dry-run` to write it out as one JSONL file instead. Exported
+  unified sessions carry per-turn timestamps and drop any turn whose span
+  overlaps a pause window. `meta.json` `end_time` is not a turn end. The
+  latest turn stays open unless `latestTurn.completedAt` is set. A turn with
+  no recorded end is refused when a pause starts after the turn began and no
+  later than the newest file write under the session folder. A pause that
+  starts after those files last changed does not refuse the upload.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
