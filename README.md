@@ -256,6 +256,22 @@ codex mcp add okwow --url https://api.okwow.ai/mcp
 codex mcp login okwow
 ```
 
+### Grok CLI
+
+```bash
+grok mcp add --transport http okwow https://api.okwow.ai/mcp
+grok mcp login okwow
+```
+
+### Antigravity CLI
+
+```bash
+agy mcp add okwow https://api.okwow.ai/mcp
+```
+
+Then run `/mcp` in `agy`, authenticate `okwow`, approve access in the browser
+and paste the code back.
+
 ### Claude (claude.ai and Claude Desktop)
 
 Open Customize → Connectors, choose Add custom connector, name it okWOW and
@@ -268,6 +284,23 @@ In ChatGPT settings, open Apps & Connectors, turn on developer mode under
 Advanced settings, and create a connector with the URL
 `https://api.okwow.ai/mcp` and OAuth authentication. Sign in to okWOW and
 approve access.
+
+### Which account and which approvals
+
+Each app signs in on its own, with the okWOW account the browser is signed in
+to at that moment. Check that it is the account whose spaces the agent should
+work in; to switch, sign the app in again after changing the account in the
+browser.
+
+A run nobody watches cannot approve a tool call, so allow the okWOW tools
+for it up front:
+
+- Claude Code: `claude -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__start_task,mcp__okwow__update_task,mcp__okwow__complete_task"`
+- Grok CLI: `grok -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__start_task,mcp__okwow__update_task,mcp__okwow__complete_task"`
+- Codex: `codex exec -c 'mcp_servers.okwow.tools.list_tasks.approval_mode="approve"' -c 'mcp_servers.okwow.tools.start_task.approval_mode="approve"' -c 'mcp_servers.okwow.tools.update_task.approval_mode="approve"' -c 'mcp_servers.okwow.tools.complete_task.approval_mode="approve"' "<prompt>"`
+- Antigravity CLI: `agy --settings '{"permissions":{"allow":["mcp(okwow/list_tasks)","mcp(okwow/start_task)","mcp(okwow/update_task)","mcp(okwow/complete_task)"]}}' -p "<prompt>"`
+
+List every okWOW tool the run needs.
 
 ## Tools
 
@@ -289,10 +322,18 @@ approve access.
 | `prepare_upload` | Read and write | Starts a file upload |
 | `create_memory`, `create_content`, `create_task` | Read and write | Saves knowledge, content and tasks |
 | `update_memory`, `update_content`, `update_task` | Read and write | Changes existing items within your permissions |
+| `start_task`, `complete_task` | Read and write | Claims a task before working on it; closes it with a report |
+| `create_share_link` | Read and write | Makes a public link to one artifact |
 | `delete_content` | Read and write | Deletes one item for every member of its place |
 
 Tools from okWOW plugins you gave this agent access to (email, chat, calendar,
 meetings) also appear, named `<app>_<tool>`. They act as you.
+
+A plain connection lists the everyday tools: knowledge, tasks, the graph and
+your plugins. The space, invite and session-capture tools are listed when the
+server URL asks for them, as this plugin does: add `?toolsets=all`, or name
+sets such as `?toolsets=knowledge,tasks,account`. `?read_only=true` lists only
+the tools that read.
 
 The server may expose additional tools. The live connection defines its current
 contract; see [MCP documentation](https://okwow.ai/docs/okwow-mcp/).
