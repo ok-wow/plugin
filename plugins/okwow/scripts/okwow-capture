@@ -1594,9 +1594,9 @@ def upload(
         return None
     path = session_file(app, path)
     key = key or session_key(app, app.file_id(path))
+    start = start or session_start(app.file_start(path))
     if not (state()["sessions"].get(key) or {}).get("eligible_at"):
         note(key, app, path, eligible_at=time.time())
-    start = start or session_start(app.file_start(path))
     mcp = MCP(server(), app.name)
     settings = mcp.call("get_session_capture", {"start": start})
     if settings.get("action") != "send":
@@ -1648,7 +1648,7 @@ def upload(
     evidence = {
         "version": receipt.get("version"), "duplicate": bool(receipt.get("duplicate")), "at": time.time(),
         "eligible_at": eligible_at, "bytes": len(payload), "source_bytes": session.source_bytes,
-        "answer_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
+        "last_entry_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
     }
     held = "mixed_project" if session.held_mixed_project else None
     mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None,
@@ -2244,6 +2244,8 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
     held = record.get("held_reason") == "mixed_project"
     if receipt and not held and receipt.get("source_bytes", 0) >= size:
         return "complete"
+    if not record.get("start") and not receipt:
+        return "unknown_scope"
     if record.get("eligible_at"):
         return "stalled"
     if held:
@@ -2259,8 +2261,6 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
         return "late_pending" if now - modified < idle else "late"
     if record.get("chat"):
         return "legacy"
-    if not record.get("start"):
-        return "unknown_scope"
     return "pending" if now - modified < idle else "overdue"
 
 
@@ -2334,7 +2334,10 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
             "receipts": len(sent),
             "duplicate_receipts": sum(1 for r in sent if r.get("duplicate")),
             "sent_bytes": sum(r.get("bytes", 0) for r in sent),
-            "seconds_from_answer": percentiles([r["at"] - r["answer_at"] for r in sent if r.get("answer_at")]),
+            "seconds_from_last_entry": percentiles([
+                r["at"] - (r.get("last_entry_at") or r["answer_at"])
+                for r in sent if r.get("last_entry_at") or r.get("answer_at")
+            ]),
             "seconds_from_eligible": percentiles([r["at"] - r["eligible_at"] for r in sent if r.get("eligible_at")]),
         }
     return report
@@ -2359,9 +2362,9 @@ def command_coverage(args: argparse.Namespace) -> None:
                            ("records whose file is gone", "records_without_file")):
             if found[key]:
                 print(f"  {found[key]:5}  {label}")
-        answer, eligible_s = found["seconds_from_answer"], found["seconds_from_eligible"]
-        print(f"  sent {found['sent_bytes']} bytes in {found['receipts']} receipts; seconds from the last answer "
-              f"p50 {answer['p50']} p95 {answer['p95']}, from becoming due p50 {eligible_s['p50']} p95 {eligible_s['p95']}")
+        last_entry, eligible_s = found["seconds_from_last_entry"], found["seconds_from_eligible"]
+        print(f"  sent {found['sent_bytes']} bytes in {found['receipts']} receipts; seconds from the last write "
+              f"p50 {last_entry['p50']} p95 {last_entry['p95']}, from becoming due p50 {eligible_s['p50']} p95 {eligible_s['p95']}")
 
 
 def current_start(env: Mapping[str, str]) -> dict[str, str]:
