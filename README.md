@@ -131,7 +131,12 @@ sessions going to okWOW?" for the current state.
   offline (it does not fetch server pause windows).
 - **Paused means never sent.** okWOW keeps every time you paused capture.
   Lines a session wrote while capture was paused are left out of every later
-  upload, and okWOW drops them again on import.
+  upload, and okWOW drops them again on import. When okWOW returns no pause
+  history, nothing is sent.
+- **Deleted means never sent again.** Capture names the session to okWOW before
+  it sends any bytes. Once you delete a captured session's chat in okWOW, okWOW
+  refuses that session from every machine and fresh installation, also when
+  its rule now points to another space or its space was deleted.
 - **Explicit folder approval and project boundaries.** A session is sent only
   when a rule covers its folder or repository; unapproved folders are held
   locally (and asked about once on session start) until you approve or dismiss
@@ -157,6 +162,14 @@ sessions going to okWOW?" for the current state.
   sending, waiting, held for approval or project boundaries, skipped and why,
   and unknown. `--days` looks back up to 30 days. It works offline and prints
   counts only, never paths, ids or content.
+- **Older sessions, by consent.** `okwow-capture history <session file>
+  --harness claude|codex --project <repository root> --since YYYY-MM-DD
+  --until YYYY-MM-DD --confirm` sends one complete Claude Code or Codex session
+  that started in that project. The whole session stays on the machine when a
+  timed line falls outside those UTC dates or has no time zone, when the
+  session leaves the project, enters a folder a rule skips or files elsewhere,
+  has an unknown working directory or more than one session id, or is or holds
+  a subagent. Pauses apply as in automatic capture.
 - **Mistral Vibe, by hand.** Vibe sessions are not captured or retried
   automatically. `okwow-capture upload --harness vibe <session folder>` sends
   one; add `--dry-run` to write it out as one JSONL file instead. Exported

@@ -46,7 +46,7 @@ import urllib.request
 import webbrowser
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -905,8 +905,10 @@ def entry_time(entry: dict[str, Any]) -> Optional[datetime]:
 
 
 def read_pauses(settings: dict[str, Any]) -> list[tuple[datetime, Optional[datetime]]]:
+    if not isinstance(settings.get("pauses"), list):
+        raise CaptureError("capture pause history is unavailable")
     found = []
-    for pause in settings.get("pauses") or []:
+    for pause in settings["pauses"]:
         started = entry_time({"timestamp": pause.get("started_at")})
         ended = entry_time({"timestamp": pause.get("ended_at")})
         if started is None or (pause.get("ended_at") is not None and ended is None):
@@ -1097,7 +1099,7 @@ def in_scope_repo(folder: str, scope_root: Path) -> bool:
 def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     path = Path(folder)
     if path == scope_root or path.is_relative_to(scope_root):
-        return in_scope_repo(folder, scope_root)
+        return False
     ignored = [Path(r) for r in SYSTEM_ROOTS]
     for extra in (CONFIG_DIR, STATE_DIR, *[d for a in APPS.values() for d in a.session_dirs()]):
         with contextlib.suppress(OSError):
@@ -1160,14 +1162,25 @@ def mixed_project_cutoff(
 ) -> tuple[Optional[int], Optional[dict[str, str]]]:
     scope_root = Path(os.path.realpath(start.get("repository_root") or start["folder"]))
     last_turn = 0
+    base = start["folder"]
+    checked = {base}
     for idx, entry in enumerate(entries):
         if is_user_turn(agent, entry):
             last_turn = idx
+        if agent == "codex" and entry.get("type") == "turn_context":
+            cwd = (entry.get("payload") or {}).get("cwd")
+            if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+                return last_turn, None
+            base = os.path.realpath(cwd)
+            if flags and flags[idx] and base != start["folder"]:
+                return last_turn, None
         if flags and flags[idx]:
             continue
-        for raw_path in entry_paths(agent, entry, start["folder"]):
+        for raw_path in [base, *entry_paths(agent, entry, base)]:
+            if raw_path in checked:
+                continue
             folder = existing_dir(raw_path)
-            if not folder or is_ignored_dir(folder, scope_root):
+            if not folder or folder in checked or is_ignored_dir(folder, scope_root):
                 continue
             try:
                 other = session_start(folder)
@@ -1175,21 +1188,26 @@ def mixed_project_cutoff(
                 continue
             if not policy_check(other):
                 return last_turn, other
+            checked.add(folder)
     return None, None
 
 
-def read_entries(path: Path) -> tuple[list[dict[str, Any]], int]:
+def read_entries(path: Path, *, strict: bool = False) -> tuple[list[dict[str, Any]], int]:
     entries = []
     size = 0
     with path.open("rb") as f:
         for raw in f:
             size += len(raw)
             try:
-                entry = json.loads(raw.decode("utf-8", errors="replace"))
+                entry = json.loads(raw.decode("utf-8", errors="strict" if strict else "replace"))
             except ValueError:
+                if strict:
+                    raise CaptureError("incomplete history record") from None
                 continue
             if isinstance(entry, dict):
                 entries.append(entry)
+            elif strict:
+                raise CaptureError("unrecognized history record")
     return entries, size
 
 
@@ -1331,6 +1349,7 @@ class Session:
         keep_lines: bool = True,
         start: Optional[dict[str, str]] = None,
         policy_check: Optional[Callable[[dict[str, str]], bool]] = None,
+        snapshot: Optional[tuple[list[dict[str, Any]], int]] = None,
     ) -> None:
         self.agent = app.agent
         self.id = ""
@@ -1353,7 +1372,9 @@ class Session:
             meta = app.read_meta(path)
             self.id = meta.get("session_id") or path.name
             meta_title = redact(meta.get("title") or "")
-        if app.entries is None:
+        if snapshot is not None:
+            entries, self.source_bytes = snapshot
+        elif app.entries is None:
             entries, self.source_bytes = read_entries(path)
         else:
             entries = [entry for entry in app.entries(path) if isinstance(entry, dict)]
@@ -1396,7 +1417,9 @@ class Session:
         if meta_title and not any(flags) and not self.held_mixed_project:
             self.title = meta_title
         for entry, paused in zip(entries, flags):
-            if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
+            if paused:
+                if app.name == "codex" and entry.get("type") == "session_meta":
+                    self._codex(entry)
                 self.paused = self.paused or entry_time(entry) is not None
                 for call_id, secret in entry_tool_calls(app.name, entry):
                     self._paused_calls.add(call_id)
@@ -2050,6 +2073,24 @@ SKIP_REASONS = {
 }
 
 
+def send_session(
+    mcp: MCP, app: App, session: Session, start: dict[str, str], path: Path
+) -> tuple[dict[str, Any], int]:
+    payload = session.payload()
+    if len(payload) > MAX_UPLOAD_BYTES:
+        raise CaptureError(f"{path} is {len(payload)} bytes after trimming; okWOW takes at most {MAX_UPLOAD_BYTES}")
+    arguments = chat_arguments(app, session, start)
+    prepared = mcp.call("prepare_upload", {
+        "session": {"id": session.id, "agent": app.agent},
+        "filename": f"{session.id}.jsonl", "size_bytes": len(payload), "content_type": "text/plain", "start": start,
+    })
+    status, _, _ = fetch("PUT", prepared["upload_url"], payload, prepared.get("headers") or {"Content-Type": "text/plain"}, timeout=120)
+    if status not in (200, 201, 204):
+        raise CaptureError(f"Upload PUT failed ({status})")
+    receipt = mcp.call("create_content", {**arguments, "upload": prepared.get("upload_id") or prepared.get("id")})
+    return receipt, len(payload)
+
+
 # TODO: split into ask_capture_settings() then read_session(), so that a session the
 # capture rules skip is never read past its start
 def upload(
@@ -2077,15 +2118,15 @@ def upload(
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
-    policy_cache: dict[tuple[str, bool], bool] = {
-        (start.get("repository") or start.get("repository_root") or start["folder"], is_soft_root(start["folder"])): True
-    }
+    policy_cache = {start["folder"]: True}
 
     def check_external(other: dict[str, str]) -> bool:
-        cache_key = (other.get("repository") or other.get("repository_root") or other["folder"], is_soft_root(other["folder"]))
+        cache_key = other["folder"]
         if cache_key not in policy_cache:
             reply = mcp.call("get_session_capture", {"start": other})
-            policy_cache[cache_key] = external_allowed(other, reply)
+            policy_cache[cache_key] = external_allowed(other, reply) and (
+                reply.get("action") != "send" or (reply.get("in") or {}).get("id") == settings["in"]["id"]
+            )
         return policy_cache[cache_key]
 
     session = Session(app, path, read_pauses(settings), start=start, policy_check=check_external)
@@ -2104,21 +2145,11 @@ def upload(
         log(f"skip {key}: no prompt from you yet")
         note(key, app, path, eligible_at=None)
         return None
-    payload = session.payload()
-    if len(payload) > MAX_UPLOAD_BYTES:
-        raise CaptureError(f"{path} is {len(payload)} bytes after trimming; okWOW takes at most {MAX_UPLOAD_BYTES}")
-    arguments = chat_arguments(app, session, start)
-    prepared = mcp.call("prepare_upload", {
-        "filename": f"{session.id}.jsonl", "size_bytes": len(payload), "content_type": "text/plain", "start": start,
-    })
-    status, _, _ = fetch("PUT", prepared["upload_url"], payload, prepared.get("headers") or {"Content-Type": "text/plain"}, timeout=120)
-    if status not in (200, 201, 204):
-        raise CaptureError(f"Upload PUT failed ({status})")
-    receipt = mcp.call("create_content", {**arguments, "upload": prepared.get("upload_id") or prepared.get("id")})
+    receipt, size = send_session(mcp, app, session, start, path)
     eligible_at = (state()["sessions"].get(key) or {}).get("eligible_at") or time.time()
     evidence = {
         "version": receipt.get("version"), "duplicate": bool(receipt.get("duplicate")), "at": time.time(),
-        "eligible_at": eligible_at, "bytes": len(payload), "source_bytes": session.source_bytes,
+        "eligible_at": eligible_at, "bytes": size, "source_bytes": session.source_bytes,
         "last_entry_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
     }
     held = "mixed_project" if session.held_mixed_project else None
@@ -2870,6 +2901,85 @@ def command_start(args: argparse.Namespace) -> None:
     print(json.dumps(start))
 
 
+def history_time(entry: dict[str, Any], since: date, until: date) -> None:
+    raw = entry.get("timestamp")
+    at = entry_time(entry)
+    if at is None or not re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", raw):
+        raise CaptureError("history has no unambiguous timestamp")
+    if not since <= at.astimezone(timezone.utc).date() <= until:
+        raise CaptureError("the session extends outside the selected UTC dates")
+
+
+def command_history(args: argparse.Namespace) -> None:
+    if not args.confirm or args.since > args.until:
+        raise CaptureError("choose a valid date range and pass --confirm to send history")
+    app = APPS[args.harness]
+    path = session_file(app, Path(args.path).expanduser())
+    project = Path(args.project).expanduser().resolve()
+    if not project.is_dir() or path.parent.name == "subagents" or (path.with_suffix("") / "subagents").exists():
+        raise CaptureError("history needs an existing project and an independent session")
+    entries, size = read_entries(path, strict=True)
+    if app.name == "claude":
+        records = [e for e in entries if e.get("type") in ("user", "assistant")]
+        if not records or len({e.get("sessionId") for e in records}) != 1 or not records[0].get("sessionId"):
+            raise CaptureError("history needs a single session identity")
+        folder = records[0].get("cwd")
+    else:
+        metadata = [e for e in entries if e.get("type") == "session_meta"]
+        if len(metadata) != 1 or metadata[0] is not entries[0]:
+            raise CaptureError("history needs a single initial session identity")
+        meta = metadata[0].get("payload") or {}
+        if isinstance(meta.get("source"), dict) or meta.get("source") == "subagent" or meta.get("parent_thread_id"):
+            raise CaptureError("history includes a child session")
+        folder = meta.get("cwd")
+    start = session_start(folder)
+    if Path(start.get("repository_root") or start["folder"]) != project or not Path(start["folder"]).is_dir():
+        raise CaptureError("the session did not start in the selected project")
+    settings_client = MCP(server(), app.name)
+    settings = settings_client.call("get_session_capture", {"start": start})
+    destination = (settings.get("in") or {}).get("id")
+    if settings.get("action") != "send" or not destination:
+        raise CaptureError("capture settings do not allow this project")
+    pauses = read_pauses(settings)
+    flags = pause_flags(entries, pauses) if pauses else [False] * len(entries)
+    checked = {start["folder"]}
+    for entry, paused in zip(entries, flags):
+        kind = entry.get("type")
+        if entry.get("isSidechain") or entry.get("agentId"):
+            raise CaptureError("history includes a child session")
+        if kind in ("user", "assistant", "response_item", "session_meta", "turn_context"):
+            history_time(entry, args.since, args.until)
+        cwd = None
+        if app.name == "claude" and kind in ("user", "assistant"):
+            cwd = entry.get("cwd") or ""
+        if app.name == "codex" and kind in ("session_meta", "turn_context"):
+            cwd = (entry.get("payload") or {}).get("cwd") or ""
+        if cwd is not None:
+            if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+                raise CaptureError("history has an unknown working directory")
+            folder = os.path.realpath(cwd)
+            if paused and folder != start["folder"]:
+                raise CaptureError("history changed projects during a pause")
+        if paused:
+            continue
+        for raw in [folder, *entry_paths(app.name, entry, folder)]:
+            resolved = existing_dir(raw)
+            if resolved in checked:
+                continue
+            if not resolved or not Path(resolved).is_relative_to(project) or not in_scope_repo(resolved, project):
+                raise CaptureError("history crosses the selected project boundary")
+            rule = settings_client.call("get_session_capture", {"start": session_start(resolved)})
+            if rule.get("action") != "send" or (rule.get("in") or {}).get("id") != destination:
+                raise CaptureError("history crosses a capture rule boundary")
+            checked.add(resolved)
+    snapshot = [entry for entry in entries if entry.get("type") != "custom-title"]
+    session = Session(app, path, pauses, snapshot=(snapshot, size))
+    if not session.id or not session.first_prompt:
+        raise CaptureError("no eligible session to send")
+    receipt, _ = send_session(settings_client, app, session, start, path)
+    print(f"Saved: {receipt.get('url') or receipt.get('id')}")
+
+
 def command_upload(args: argparse.Namespace) -> None:
     path = Path(args.path).expanduser()
     app = APPS[args.harness] if args.harness else detect(path, os.environ)
@@ -2964,6 +3074,14 @@ def main() -> None:
     p.add_argument("--repository", action="store_true",
                    help="use the top folder of its git repository, so a rule covers the repository's clones and worktrees")
     p.set_defaults(run=command_start)
+    p = sub.add_parser("history", help="send one complete session within a chosen project and UTC period (try 30 days)")
+    p.add_argument("path")
+    p.add_argument("--harness", required=True, choices=("claude", "codex"))
+    p.add_argument("--project", required=True, help="repository root or exact start folder outside git")
+    p.add_argument("--since", required=True, type=date.fromisoformat, help="first UTC date, YYYY-MM-DD")
+    p.add_argument("--until", required=True, type=date.fromisoformat, help="last UTC date, YYYY-MM-DD")
+    p.add_argument("--confirm", action="store_true", help="authorize this one upload")
+    p.set_defaults(run=command_history)
     p = sub.add_parser("upload", help="send one session now")
     p.add_argument("path")
     p.add_argument("--harness", choices=sorted(APPS), help="the app that wrote the file (default: detected from its folder)")

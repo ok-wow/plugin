@@ -1,7 +1,7 @@
 ---
 name: capture
 description: Use when the user asks about okWOW session capture (for example "are my sessions going to okWOW?", "send this repo's sessions to Engineering", "stop syncing this folder", "where do this folder's sessions go?", "upload this session now"). Checks, connects, changes or runs okWOW session capture.
-argument-hint: "[status | connect | rules | upload]"
+argument-hint: "[status | connect | rules | upload | history]"
 ---
 
 # okWOW session capture
@@ -82,5 +82,18 @@ Mistral Vibe sessions are sent only this way, with no hooks. Sign in once with
 `~/.vibe/logs/session`, and `--harness vibe`. With `--dry-run`, standard output
 is the session as one JSONL file. Subagent sessions and compacted sessions are
 refused.
+
+## Send an older session
+
+For a Claude Code or Codex session that automatic capture never sent, first
+agree with the user on the agent, the project (its repository root, or its
+start folder outside git) and a period of UTC dates; suggest the last 30
+days. Name all three and get the user's yes, then run
+`python3 "$CAPTURE" history <session file> --harness claude|codex --project <path> --since YYYY-MM-DD --until YYYY-MM-DD --confirm`.
+Without `--confirm` it sends nothing. It refuses the whole session when any
+part falls outside that agent, project or period, cannot be dated, enters a
+folder a rule skips or files elsewhere, or comes from a subagent. Report the
+refusal as it is, and never widen the period or project to get a session
+through without asking.
 
 If capture seems to fail, its log is `~/.local/state/okwow/capture.log`.
