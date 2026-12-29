@@ -295,6 +295,27 @@ def main() -> int:
         check("a pause after the session files last changed does not refuse an open Vibe turn",
               kept_stale, stale_lines or "refused")
 
+        unreadable_open = sessions / "unified" / "unreadable-open-turn"
+        unified(unreadable_open)
+        for root, _dirs, files in os.walk(unreadable_open):
+            for name in files:
+                os.utime(os.path.join(root, name), (stale_mtime, stale_mtime))
+        blocked = unreadable_open / "blocked"
+        blocked.mkdir()
+        (blocked / "note").write_text("x")
+        os.utime(blocked / "note", (stale_mtime, stale_mtime))
+        blocked.chmod(0)
+        try:
+            try:
+                mod.Session(mod.APPS["vibe"], unreadable_open, pauses=next_day_pause)
+                refused_unreadable = False
+            except mod.CaptureError:
+                refused_unreadable = True
+        finally:
+            blocked.chmod(0o755)
+        check("an unreadable session subfolder refuses an open Vibe turn instead of using a stale mtime",
+              refused_unreadable)
+
         finished_title = sessions / "unified" / "finished-title"
         unified(finished_title, extra_meta={"title": "paused-first-prompt-leak"})
         write(finished_title / "generations/01/projection-state.json", {

@@ -1590,13 +1590,14 @@ def vibe_meta(folder: Path) -> dict[str, Any]:
 
 def folder_newest_mtime(folder: Path) -> Optional[datetime]:
     newest = None
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
     try:
-        for root, _dirs, files in os.walk(folder, followlinks=False):
+        for root, _dirs, files in os.walk(folder, onerror=raise_walk_error, followlinks=False):
             for name in files:
-                try:
-                    mtime = os.stat(os.path.join(root, name), follow_symlinks=False).st_mtime
-                except OSError:
-                    continue
+                mtime = os.stat(os.path.join(root, name), follow_symlinks=False).st_mtime
                 if newest is None or mtime > newest:
                     newest = mtime
     except OSError:
