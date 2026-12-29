@@ -879,8 +879,80 @@ def scrub(value: Any) -> Any:
     return value
 
 
+def entry_time(entry: dict[str, Any]) -> Optional[datetime]:
+    value = entry.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        # EXTERNAL(CPython 3.9): fromisoformat reads no trailing Z
+        found = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return found if found.tzinfo else found.replace(tzinfo=timezone.utc)
+
+
+def read_pauses(settings: dict[str, Any]) -> list[tuple[datetime, Optional[datetime]]]:
+    found = []
+    for pause in settings.get("pauses") or []:
+        started = entry_time({"timestamp": pause.get("started_at")})
+        ended = entry_time({"timestamp": pause.get("ended_at")})
+        if started is None or (pause.get("ended_at") is not None and ended is None):
+            raise CaptureError(f"okWOW sent a pause it does not date: {pause}")
+        found.append((started, ended))
+    return found
+
+
+def pause_flags(
+    entries: list[dict[str, Any]], pauses: list[tuple[datetime, Optional[datetime]]]
+) -> list[bool]:
+    times = [entry_time(entry) for entry in entries]
+    if not any(times):
+        raise CaptureError("capture was paused at some point and this session's records carry no time")
+    after: list[Optional[datetime]] = []
+    upcoming = None
+    for at in reversed(times):
+        upcoming = at or upcoming
+        after.append(upcoming)
+    after.reverse()
+    flags = []
+    before = None
+    for at, following in zip(times, after):
+        if at is not None:
+            before = at
+            flags.append(any(start <= at and (end is None or at < end) for start, end in pauses))
+        else:
+            lower = before if before is not None else following
+            flags.append(any(
+                (following is None or start <= following) and (end is None or lower < end)
+                for start, end in pauses
+            ))
+    return flags
+
+
+def entry_tool_calls(agent: str, entry: dict[str, Any]) -> Iterator[tuple[str, bool]]:
+    if agent == "claude":
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    call_id = block.get("id") or ""
+                    if call_id:
+                        yield call_id, touches_secrets(tool_input_text(block.get("input")))
+    elif agent == "codex" and entry.get("type") == "response_item":
+        payload = entry.get("payload") or {}
+        if payload.get("type") in ("function_call", "custom_tool_call"):
+            call_id = payload.get("call_id") or ""
+            if call_id:
+                arguments = payload.get("arguments") or payload.get("input") or ""
+                with contextlib.suppress(ValueError, TypeError):
+                    arguments = json.loads(arguments)
+                yield call_id, touches_secrets(tool_input_text(arguments))
+
+
 class Session:
-    def __init__(self, app: "App", path: Path) -> None:
+    def __init__(
+        self, app: "App", path: Path, pauses: Optional[list[tuple[datetime, Optional[datetime]]]] = None
+    ) -> None:
         self.agent = app.agent
         self.id = ""
         self.title = ""
@@ -888,10 +960,29 @@ class Session:
         self.started = ""
         self.lines: list[str] = []
         self._secret_calls: set[str] = set()
+        self._paused_calls: set[str] = set()
+        self._paused_titles: set[str] = set()
+        self.paused = False
+        entries = []
         for raw in path.open(encoding="utf-8", errors="replace"):
             try:
                 entry = json.loads(raw)
             except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+        flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
+        for entry, paused in zip(entries, flags):
+            if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
+                self.paused = self.paused or entry_time(entry) is not None
+                for call_id, secret in entry_tool_calls(app.name, entry):
+                    self._paused_calls.add(call_id)
+                    if secret:
+                        self._secret_calls.add(call_id)
+                if entry.get("type") == "custom-title" and entry.get("customTitle"):
+                    self._paused_titles.add(entry["customTitle"])
+                continue
+            if self.paused and entry.get("isCompactSummary"):
                 continue
             kept = app.parse(self, entry)
             if kept is not None:
@@ -911,11 +1002,16 @@ class Session:
         if kind not in KEEP_CLAUDE_LINES:
             return None
         if kind == "custom-title":
+            if entry.get("customTitle") in self._paused_titles:
+                return None
             self.title = redact(entry.get("customTitle") or "") or self.title
             return {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
         if entry.get("isSidechain"):
             return None
         self.id = self.id or entry.get("sessionId", "")
+        for call_id, secret in entry_tool_calls("claude", entry):
+            if secret:
+                self._secret_calls.add(call_id)
         message = entry.get("message") or {}
         content = message.get("content")
         typed = kind == "user" and not entry.get("isMeta") and not entry.get("isCompactSummary")
@@ -923,15 +1019,24 @@ class Session:
             if typed:
                 self._prompt(content)
         elif isinstance(content, list):
+            kept_blocks = []
+            dropped_paused = False
             for block in content:
                 if not isinstance(block, dict):
+                    kept_blocks.append(block)
+                    continue
+                if block.get("type") == "tool_result" and block.get("tool_use_id") in self._paused_calls:
+                    dropped_paused = True
                     continue
                 if block.get("type") == "text" and typed:
                     self._prompt(block.get("text", ""))
-                elif block.get("type") == "tool_use" and touches_secrets(tool_input_text(block.get("input"))):
-                    self._secret_calls.add(block.get("id", ""))
                 elif block.get("type") == "tool_result" and block.get("tool_use_id") in self._secret_calls:
                     block["content"] = SECRETS_OMITTED
+                kept_blocks.append(block)
+            if dropped_paused:
+                if not kept_blocks:
+                    return None
+                entry = {**entry, "message": {**message, "content": kept_blocks}}
         return {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
 
     def _codex(self, entry: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -941,6 +1046,9 @@ class Session:
             return {**entry, "payload": {k: v for k, v in payload.items() if k in KEEP_CODEX_META}}
         if entry.get("type") != "response_item":
             return None
+        for call_id, secret in entry_tool_calls("codex", entry):
+            if secret:
+                self._secret_calls.add(call_id)
         item = payload.get("type")
         if item == "message" and payload.get("role") == "user":
             for block in payload.get("content") or []:
@@ -948,13 +1056,9 @@ class Session:
                     text = block.get("text", "")
                     if not text.startswith(("# AGENTS.md", "<")):
                         self._prompt(text)
-        elif item in ("function_call", "custom_tool_call"):
-            arguments = payload.get("arguments") or payload.get("input") or ""
-            with contextlib.suppress(ValueError, TypeError):
-                arguments = json.loads(arguments)
-            if touches_secrets(tool_input_text(arguments)):
-                self._secret_calls.add(payload.get("call_id", ""))
         elif item in ("function_call_output", "custom_tool_call_output"):
+            if payload.get("call_id") in self._paused_calls:
+                return None
             if payload.get("call_id") in self._secret_calls:
                 payload["output"] = SECRETS_OMITTED
         elif item == "reasoning":
@@ -1166,7 +1270,11 @@ def upload(
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
-    session = Session(app, path)
+    session = Session(app, path, read_pauses(settings))
+    if session.paused and not (session.id and session.first_prompt):
+        log(f"skip {key}: written while capture was paused")
+        mark(key, app, path, start=start, skipped="skip")
+        return None
     if not session.id:
         raise CaptureError(f"{path} has no session id")
     if not session.first_prompt:

@@ -55,6 +55,7 @@ class Fake:
     def __init__(self) -> None:
         self.decide: Callable[[Any], str] = lambda start: "send"
         self.reason = "rule"
+        self.pauses: list[dict[str, Any]] = []
         self.space: dict[str, Any] | None = SPACE
         self.settings_url = "https://app.example/settings/authorized-apps"
         self.on_settings: Callable[[], None] = lambda: None
@@ -236,7 +237,7 @@ class Fake:
                     action = fake.decide(start)
                     return ok({"action": action, "in": fake.space if action == "send" else None,
                                "reason": None if action == "send" else fake.reason,
-                               "settings_url": fake.settings_url})
+                               "settings_url": fake.settings_url, "pauses": fake.pauses})
                 if name in ("prepare_upload", "create_content") and "in" in arguments:
                     return refuse("capture sent its own space")
                 if name in ("prepare_upload", "create_content") and fake.decide(start) != "send":
@@ -457,6 +458,10 @@ class Home:
     def log(self) -> str:
         path = self.dir / ".local" / "state" / "okwow" / "capture.log"
         return path.read_text() if path.exists() else ""
+
+    def state(self) -> dict[str, Any]:
+        path = self.dir / ".local" / "state" / "okwow" / "capture-state.json"
+        return json.loads(path.read_text()) if path.exists() else {}
 
     def token(self, agent: str = "claude") -> Path:
         return self.config / f"capture-token-{agent}.json"
@@ -827,6 +832,115 @@ def main() -> int:
              and "s5: okWOW's rule" not in home.log(), home.log()[-400:])
         fake.decide = lambda start: "send"
         fake.reason = "rule"
+
+        fake.reset()
+        fake.pauses = [{"started_at": "2026-11-01T11:00:00+00:00", "ended_at": "2026-11-01T12:00:00+00:00"}]
+        paused = home.projects / "s5p.jsonl"
+        turns = [("2026-11-01T10:59:59.500Z", "before-the-pause"), ("2026-11-01T11:00:00.000Z", "during-the-pause"),
+                 ("2026-11-01T12:00:00.000Z", "after-the-pause")]
+        with paused.open("w") as f:
+            for at, text in turns:
+                for kind in ("user", "assistant"):
+                    f.write(json.dumps({"type": kind, "sessionId": "s5p", "cwd": str(app), "timestamp": at,
+                                        "message": {"role": kind, "content": f"{kind} {text}"}}) + "\n")
+                if text == "before-the-pause":
+                    f.write(json.dumps({"type": "custom-title", "customTitle": "title-early-in-the-pause",
+                                        "sessionId": "s5p"}) + "\n")
+                if text == "after-the-pause":
+                    f.write(json.dumps({"type": "custom-title", "customTitle": "title-early-in-the-pause",
+                                        "sessionId": "s5p"}) + "\n")
+                    f.write(json.dumps({"type": "user", "sessionId": "s5p", "cwd": str(app), "isCompactSummary": True,
+                                        "timestamp": "2026-11-01T12:00:02Z",
+                                        "message": {"role": "user", "content": "summary-restating-the-pause"}}) + "\n")
+                if text == "during-the-pause":
+                    f.write(json.dumps({"type": "custom-title", "customTitle": "title-during-the-pause",
+                                        "sessionId": "s5p"}) + "\n")
+                    f.write(json.dumps({"type": "assistant", "sessionId": "s5p", "cwd": str(app),
+                                        "timestamp": "2026-11-01T11:59:59Z",
+                                        "message": {"role": "assistant", "content": [
+                                            {"type": "tool_use", "id": "tu-pause-env", "name": "Read",
+                                             "input": {"file_path": "/app/.env"}}]}})+ "\n")
+                    f.write(json.dumps({"type": "user", "sessionId": "s5p", "cwd": str(app),
+                                        "timestamp": "2026-11-01T12:00:01Z",
+                                        "message": {"role": "user", "content": [
+                                            {"type": "tool_result", "tool_use_id": "tu-pause-env",
+                                             "content": "PLAIN_ENV_VALUE=never-upload-from-paused-call"}]}}) + "\n")
+        home.fire("SessionEnd", "s5p", paused, app)
+        wait(lambda: "create_content" in fake.tools())
+        body = b"".join(fake.puts).decode()
+        sent = json.dumps([c["arguments"] for c in fake.calls]) + body
+        case("a session resumed after a pause sends what came before and after it, and nothing written inside it",
+             "before-the-pause" in body and "after-the-pause" in body and "during-the-pause" not in sent,
+             body[-600:])
+        case("a tool result arriving after a pause for a call started during the pause is dropped",
+             "never-upload-from-paused-call" not in sent, body[-600:])
+        case("an untimed title set early in a pause is dropped, along with later copies of it",
+             "title-early-in-the-pause" not in sent, sent[-600:])
+        case("a compaction summary written after a pause is dropped",
+             "summary-restating-the-pause" not in sent, body[-600:])
+
+        fake.reset()
+        wholly = home.projects / "s5w.jsonl"
+        with wholly.open("w") as f:
+            for kind in ("user", "assistant"):
+                f.write(json.dumps({"type": kind, "sessionId": "s5w", "cwd": str(app), "timestamp": "2026-11-01T11:30:00Z",
+                                    "message": {"role": kind, "content": f"{kind} wholly-in-the-pause"}}) + "\n")
+        home.fire("SessionEnd", "s5w", wholly, app)
+        wait(lambda: "skip claude:s5w" in home.log())
+        case("a session written wholly inside a pause is skipped as paused, not failed",
+             not fake.puts and "skip claude:s5w: written while capture was paused" in home.log()
+             and "error claude:s5w" not in home.log()
+             and home.state()["sessions"].get("claude:s5w", {}).get("skipped") == "skip",
+             home.log()[-400:])
+
+        fake.reset()
+        after_old_pause = home.projects / "s5o.jsonl"
+        after_old_pause.write_text(
+            json.dumps({"type": "file-history-snapshot", "snapshot": {"timestamp": "2026-11-02T09:00:00Z"}}) + "\n"
+            + json.dumps({"type": "custom-title", "customTitle": "title-after-an-old-pause", "sessionId": "s5o"}) + "\n"
+            + "".join(json.dumps({"type": kind, "sessionId": "s5o", "cwd": str(app), "timestamp": at, **extra,
+                                  "message": {"role": kind, "content": text}}) + "\n"
+                      for kind, at, text, extra in [
+                          ("user", "2026-11-02T09:00:01Z", "prompt-after-an-old-pause", {}),
+                          ("assistant", "2026-11-02T09:00:05Z", "answer-after-an-old-pause", {}),
+                          ("user", "2026-11-02T09:30:00Z", "summary-after-an-old-pause", {"isCompactSummary": True}),
+                      ]))
+        home.fire("SessionEnd", "s5o", after_old_pause, app)
+        wait(lambda: "create_content" in fake.tools())
+        old_body = b"".join(fake.puts).decode()
+        case("leading untimed lines of a session that began after a pause ended are not treated as paused",
+             "summary-after-an-old-pause" in old_body
+             and call(fake, "create_content").get("title") == "title-after-an-old-pause",
+             old_body[-600:])
+
+        fake.reset()
+        codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
+        with codex_paused.open("w") as f:
+            f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T11:05:00Z",
+                                "payload": {"id": "c5p", "cwd": str(app)}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:05:01Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-during-pause"}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:59:59Z",
+                                "payload": {"type": "function_call", "call_id": "fc-pause-env",
+                                            "name": "exec_command", "arguments": json.dumps({"cmd": "cat .env"})}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:01Z",
+                                "payload": {"type": "function_call_output", "call_id": "fc-pause-env",
+                                            "output": "CODEX_ENV_VALUE=never-upload-codex-paused-call"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:05Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "codex-after-pause"}]}}) + "\n")
+        home.fire("SessionEnd", "c5p", codex_paused, app, app="codex")
+        wait(lambda: "create_content" in fake.tools())
+        codex_body = b"".join(fake.puts).decode()
+        codex_sent = json.dumps([c["arguments"] for c in fake.calls]) + codex_body
+        case("a Codex session started during a pause still uploads post-pause turns and drops paused call outputs",
+             call(fake, "create_content").get("session", {}).get("id") == "c5p"
+             and "codex-after-pause" in codex_body
+             and "codex-during-pause" not in codex_sent
+             and "never-upload-codex-paused-call" not in codex_sent,
+             codex_body[-600:])
+        fake.pauses = []
 
         fake.reset()
         fake.space = None
