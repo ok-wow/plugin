@@ -1066,7 +1066,9 @@ def in_scope_repo(folder: str, scope_root: Path) -> bool:
     if not superproject:
         return False
     real_super = Path(os.path.realpath(superproject))
-    return real_super == scope_root or real_super.is_relative_to(scope_root)
+    if not (real_super == scope_root or real_super.is_relative_to(scope_root)):
+        return False
+    return in_scope_repo(str(real_super), scope_root)
 
 
 def is_ignored_dir(folder: str, scope_root: Path) -> bool:
