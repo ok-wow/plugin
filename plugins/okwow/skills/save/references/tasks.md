@@ -90,6 +90,6 @@ what happened.
 
 ## Other changes
 
-`assign` takes an `owner`, never a bare name: find the person with
-`search_entities`. Assign work to someone else only when the user asks.
+`assign` takes an `owner`: `me` for yourself; for anyone else find the person
+with `search_entities`. Assign work to someone else only when the user asks.
 `set_due` takes `due_at`; `null` clears it.

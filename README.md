@@ -236,7 +236,7 @@ for it up front:
 
 - Claude Code: `claude -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__update_task"`
 - Grok CLI: `grok -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__update_task"`
-- Codex: `codex exec -c 'mcp_servers.okwow.tools.update_task.approval_mode="approve"' "<prompt>"`
+- Codex: `codex exec -c 'mcp_servers.okwow.tools.list_tasks.approval_mode="approve"' -c 'mcp_servers.okwow.tools.update_task.approval_mode="approve"' "<prompt>"`
 - Antigravity CLI: `agy --settings '{"permissions":{"allow":["mcp(okwow/list_tasks)","mcp(okwow/update_task)"]}}' -p "<prompt>"`
 
 List every okWOW tool the run needs.
