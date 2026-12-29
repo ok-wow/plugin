@@ -1124,10 +1124,35 @@ def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     return False
 
 
-def external_allowed(other: dict[str, str], reply: dict[str, Any]) -> bool:
-    if other.get("repository_root") and not is_soft_root(other["folder"]):
-        return reply.get("action") == "send"
-    return not (reply.get("action") == "skip" and reply.get("reason") == "rule")
+def own_project(folder: str, start: dict[str, str]) -> bool:
+    scope_root = Path(os.path.realpath(start.get("repository_root") or start["folder"]))
+    path = Path(folder)
+    return (path == scope_root or path.is_relative_to(scope_root)) and in_scope_repo(folder, scope_root)
+
+
+def capture_allowed(other: dict[str, str], reply: dict[str, Any], space_id: str, own: bool) -> bool:
+    if reply.get("action") == "send":
+        return (reply.get("in") or {}).get("id") == space_id
+    if reply.get("action") == "skip" and reply.get("reason") in ("rule", "limited"):
+        return False
+    return own or not (other.get("repository_root") and not is_soft_root(other["folder"]))
+
+
+def capture_reply(mcp: "MCP", replies: dict[str, dict[str, Any]], start: dict[str, str]) -> dict[str, Any]:
+    key = json.dumps([mcp.agent, start], sort_keys=True)
+    if key not in replies:
+        replies[key] = mcp.call("get_session_capture", {"start": start})
+    return replies[key]
+
+
+def folder_check(
+    mcp: "MCP", replies: dict[str, dict[str, Any]], start: dict[str, str], space_id: str
+) -> Callable[[dict[str, str]], bool]:
+    def allowed(other: dict[str, str]) -> bool:
+        reply = capture_reply(mcp, replies, other)
+        return capture_allowed(other, reply, space_id, own_project(other["folder"], start))
+
+    return allowed
 
 
 def is_user_turn(agent: str, entry: dict[str, Any]) -> bool:
@@ -1177,9 +1202,12 @@ def mixed_project_cutoff(
             last_turn = idx
         if agent == "codex" and entry.get("type") == "turn_context":
             cwd = (entry.get("payload") or {}).get("cwd")
-            if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+            if not cwd or not os.path.isabs(cwd):
                 return last_turn, None
             base = os.path.realpath(cwd)
+            inside = Path(base) == scope_root or Path(base).is_relative_to(scope_root)
+            if not os.path.isdir(base) and not inside:
+                return last_turn, None
             if flags and flags[idx] and base != start["folder"]:
                 return last_turn, None
         if flags and flags[idx]:
@@ -2071,12 +2099,14 @@ def chat_arguments(app: App, session: Session, start: Optional[dict[str, str]]) 
     return arguments
 
 
+DELETED_SESSION = "This session was deleted"
 SKIP_REASONS = {
     "paused": "session capture is paused in okWOW",
     "rule": "okWOW's rule for sessions started in {} is Don't send",
     "default": "sessions started in {} match no rule, and Everything else is Don't send in okWOW",
     "unapproved": "no rule in okWOW covers sessions started in {}; approve its folder or repository to send it",
     "mixed_project": "sessions started in {} crossed into an excluded or unapproved project and are held locally",
+    "deleted": "you deleted this session in okWOW, so capture does not send it again",
     None: "okWOW's settings skip sessions started in {}",
 }
 
@@ -2102,7 +2132,8 @@ def send_session(
 # TODO: split into ask_capture_settings() then read_session(), so that a session the
 # capture rules skip is never read past its start
 def upload(
-    app: App, path: Path, start: Optional[dict[str, str]] = None, key: str = "", dry_run: bool = False
+    app: App, path: Path, start: Optional[dict[str, str]] = None, key: str = "", dry_run: bool = False,
+    replies: Optional[dict[str, dict[str, Any]]] = None,
 ) -> Optional[dict[str, Any]]:
     if dry_run:
         session = Session(app, path)
@@ -2126,18 +2157,8 @@ def upload(
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
-    policy_cache = {start["folder"]: True}
-
-    def check_external(other: dict[str, str]) -> bool:
-        cache_key = other["folder"]
-        if cache_key not in policy_cache:
-            reply = mcp.call("get_session_capture", {"start": other})
-            policy_cache[cache_key] = external_allowed(other, reply) and (
-                reply.get("action") != "send" or (reply.get("in") or {}).get("id") == settings["in"]["id"]
-            )
-        return policy_cache[cache_key]
-
-    session = Session(app, path, read_pauses(settings), start=start, policy_check=check_external)
+    check = folder_check(mcp, {} if replies is None else replies, start, settings["in"]["id"])
+    session = Session(app, path, read_pauses(settings), start=start, policy_check=check)
     if session.held_mixed_project and not session.first_prompt:
         log(f"skip {key}: {SKIP_REASONS['mixed_project'].format(start['folder'])}")
         mark(key, app, path, start=start, skipped="skip", skip_reason="mixed_project",
@@ -2153,7 +2174,15 @@ def upload(
         log(f"skip {key}: no prompt from you yet")
         note(key, app, path, eligible_at=None)
         return None
-    receipt, size = send_session(mcp, app, session, start, path)
+    try:
+        receipt, size = send_session(mcp, app, session, start, path)
+    except CaptureError as error:
+        if DELETED_SESSION not in str(error):
+            raise
+        log(f"skip {key}: {SKIP_REASONS['deleted']}")
+        mark(key, app, path, start=start, skipped="skip", skip_reason="deleted",
+             held_reason=None, held_start=None, eligible_at=None)
+        return None
     eligible_at = (state()["sessions"].get(key) or {}).get("eligible_at") or time.time()
     evidence = {
         "version": receipt.get("version"), "duplicate": bool(receipt.get("duplicate")), "at": time.time(),
@@ -2209,9 +2238,9 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
     _PARENT_SCANS.clear()
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
     still_unapproved: set[str] = set()
-    held_checked: dict[tuple[str, str], bool] = {}
+    replies: dict[str, dict[str, Any]] = {}
     for key, record in list(state()["sessions"].items()):
-        if only and key != only:
+        if only and key != only or record.get("skip_reason") == "deleted":
             continue
         path = Path(record.get("path", ""))
         try:
@@ -2231,20 +2260,18 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
             continue
         if is_mixed and handled(record, modified):
             offending = record.get("held_start")
-            if not offending:
+            if not offending or not start:
                 continue
-            check_key = (app.name, json.dumps(offending, sort_keys=True))
-            if check_key not in held_checked:
-                try:
-                    reply = MCP(server(), app.name).call("get_session_capture", {"start": offending})
-                    held_checked[check_key] = external_allowed(offending, reply)
-                except Exception as error:  # noqa: BLE001
-                    log(f"error {key}: {error}")
+            try:
+                mcp = MCP(server(), app.name)
+                space = (capture_reply(mcp, replies, start).get("in") or {}).get("id") or ""
+                if not folder_check(mcp, replies, start, space)(offending):
                     continue
-            if not held_checked[check_key]:
+            except Exception as error:  # noqa: BLE001
+                log(f"error {key}: {error}")
                 continue
         try:
-            upload(app, path, start, key)
+            upload(app, path, start, key, replies=replies)
         except Exception as error:  # noqa: BLE001
             log(f"error {key}: {error}")
             continue
@@ -2269,7 +2296,7 @@ def watch(key: str) -> None:
         deadline = time.time() + WATCH_HOURS * 3600
         while time.time() < deadline:
             record = state()["sessions"].get(key)
-            if not record:
+            if not record or record.get("skip_reason") == "deleted":
                 return
             path = Path(record.get("path", ""))
             try:
@@ -2732,6 +2759,7 @@ COVERAGE_STATES = {
     "excluded_paused": "skipped: capture was paused",
     "excluded_rule": "skipped: a rule says Don't send",
     "excluded_default": "skipped: no rule, and Everything else is Don't send",
+    "excluded_deleted": "skipped: you deleted it in okWOW",
     "excluded_unrecorded": "skipped, reason not recorded",
     "unknown_scope": "unknown: capture could not tell where it started",
     "unseen": "unknown: no hook ever reported it",
@@ -2751,6 +2779,8 @@ def percentiles(values: list[float]) -> dict[str, Any]:
 def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float, now: float, idle: float) -> str:
     if record is None:
         return "unseen"
+    if record.get("skip_reason") == "deleted":
+        return "excluded_deleted"
     receipt = record.get("receipt")
     held = record.get("held_reason") == "mixed_project"
     if receipt and not held and receipt.get("source_bytes", 0) >= size:
@@ -2909,6 +2939,9 @@ def command_start(args: argparse.Namespace) -> None:
     print(json.dumps(start))
 
 
+HISTORY_DATED = ("user", "assistant", "response_item", "session_meta", "turn_context")
+
+
 def history_time(entry: dict[str, Any], since: date, until: date) -> None:
     raw = entry.get("timestamp")
     at = entry_time(entry)
@@ -2943,20 +2976,23 @@ def command_history(args: argparse.Namespace) -> None:
     start = session_start(folder)
     if Path(start.get("repository_root") or start["folder"]) != project or not Path(start["folder"]).is_dir():
         raise CaptureError("the session did not start in the selected project")
-    settings_client = MCP(server(), app.name)
-    settings = settings_client.call("get_session_capture", {"start": start})
+    mcp = MCP(server(), app.name)
+    settings = mcp.call("get_session_capture", {"start": start})
     destination = (settings.get("in") or {}).get("id")
     if settings.get("action") != "send" or not destination:
         raise CaptureError("capture settings do not allow this project")
     pauses = read_pauses(settings)
     flags = pause_flags(entries, pauses) if pauses else [False] * len(entries)
-    checked = {start["folder"]}
-    for entry, paused in zip(entries, flags):
+    dated = [i for i, e in enumerate(entries) if e.get("type") in HISTORY_DATED]
+    kept = []
+    for idx, (entry, paused) in enumerate(zip(entries, flags)):
         kind = entry.get("type")
         if entry.get("isSidechain") or entry.get("agentId"):
             raise CaptureError("history includes a child session")
-        if kind in ("user", "assistant", "response_item", "session_meta", "turn_context"):
+        if kind in HISTORY_DATED or (kind == "custom-title" and entry.get("timestamp") is not None):
             history_time(entry, args.since, args.until)
+        elif kind == "custom-title" and not (dated and dated[0] < idx < dated[-1]):
+            continue
         cwd = None
         if app.name == "claude" and kind in ("user", "assistant"):
             cwd = entry.get("cwd") or ""
@@ -2964,27 +3000,24 @@ def command_history(args: argparse.Namespace) -> None:
             cwd = (entry.get("payload") or {}).get("cwd") or ""
         if cwd is not None:
             if not os.path.isabs(cwd) or not os.path.isdir(cwd):
-                raise CaptureError("history has an unknown working directory")
-            folder = os.path.realpath(cwd)
-            if paused and folder != start["folder"]:
+                raise CaptureError(f"history has an unknown working directory: {cwd or 'none'}")
+            if paused and os.path.realpath(cwd) != start["folder"]:
                 raise CaptureError("history changed projects during a pause")
-        if paused:
-            continue
-        for raw in [folder, *entry_paths(app.name, entry, folder)]:
-            resolved = existing_dir(raw)
-            if resolved in checked:
-                continue
-            if not resolved or not Path(resolved).is_relative_to(project) or not in_scope_repo(resolved, project):
-                raise CaptureError("history crosses the selected project boundary")
-            rule = settings_client.call("get_session_capture", {"start": session_start(resolved)})
-            if rule.get("action") != "send" or (rule.get("in") or {}).get("id") != destination:
-                raise CaptureError("history crosses a capture rule boundary")
-            checked.add(resolved)
-    snapshot = [entry for entry in entries if entry.get("type") != "custom-title"]
-    session = Session(app, path, pauses, snapshot=(snapshot, size))
+        kept.append(entry)
+    cut, other = mixed_project_cutoff(app.name, entries, start, folder_check(mcp, {}, start, destination), flags)
+    if cut is not None:
+        where = other["folder"] if other else "a working directory capture cannot place"
+        raise CaptureError(f"history reaches {where}, which capture does not send to this space; nothing was sent")
+    session = Session(app, path, pauses, snapshot=(kept, size))
     if not session.id or not session.first_prompt:
         raise CaptureError("no eligible session to send")
-    receipt, _ = send_session(settings_client, app, session, start, path)
+    key = session_key(app, app.file_id(path))
+    receipt, sent = send_session(mcp, app, session, start, path)
+    evidence = {"version": receipt.get("version"), "duplicate": bool(receipt.get("duplicate")), "at": time.time(),
+                "bytes": sent, "source_bytes": session.source_bytes, "history": True}
+    mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None,
+         held_reason=None, held_start=None, eligible_at=None, receipt=evidence)
+    log(f"history {key}: uploaded as {receipt.get('id')}")
     print(f"Saved: {receipt.get('url') or receipt.get('id')}")
 
 
@@ -2993,6 +3026,14 @@ def command_upload(args: argparse.Namespace) -> None:
     app = APPS[args.harness] if args.harness else detect(path, os.environ)
     if app is None:
         raise CaptureError(f"{path} is not in any supported app's session folders; name the app with --harness")
+    if not args.dry_run:
+        days = (time.time() - session_file(app, path).stat().st_mtime) / 86400
+        if days > FORGET_DAYS:
+            raise CaptureError(
+                f"{path} was last written {int(days)} days ago, before automatic capture's {FORGET_DAYS} days; "
+                "send an older Claude Code or Codex session with `okwow-capture history`, which asks for its "
+                "project and UTC dates"
+            )
     receipt = upload(app, path, dry_run=args.dry_run)
     if receipt:
         print(f"Saved: {receipt.get('url') or receipt.get('id')}")

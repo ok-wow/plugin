@@ -136,7 +136,9 @@ sessions going to okWOW?" for the current state.
 - **Deleted means never sent again.** Capture names the session to okWOW before
   it sends any bytes. Once you delete a captured session's chat in okWOW, okWOW
   refuses that session from every machine and fresh installation, also when
-  its rule now points to another space or its space was deleted.
+  its rule now points to another space or its space was deleted. Capture then
+  marks it skipped as deleted and stops offering it; `coverage` counts it as
+  deleted.
 - **Explicit folder approval and project boundaries.** A session is sent only
   when a rule covers its folder or repository; unapproved folders are held
   locally (and asked about once on session start) until you approve or dismiss
@@ -146,7 +148,12 @@ sessions going to okWOW?" for the current state.
   after it are held locally. A git submodule of the approved repository stays
   in scope, because its superproject chain ends at that repository; a plain
   nested clone is still looked up, and so is a submodule of that nested clone.
-  OS directories
+  Inside the start's own repository, a folder holds the turn only when a rule
+  skips it or files it in another space, so a session started in a subfolder
+  can still read the repository root. A turn into another repository whose
+  rule files it in another space is held too. A Codex turn whose working
+  folder no longer exists is held, unless that folder was inside the start's
+  repository. OS directories
   (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
   `/sys`), temp folders without a git repo, and non-repo dot-directories under
   `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git
@@ -165,11 +172,15 @@ sessions going to okWOW?" for the current state.
 - **Older sessions, by consent.** `okwow-capture history <session file>
   --harness claude|codex --project <repository root> --since YYYY-MM-DD
   --until YYYY-MM-DD --confirm` sends one complete Claude Code or Codex session
-  that started in that project. The whole session stays on the machine when a
-  timed line falls outside those UTC dates or has no time zone, when the
-  session leaves the project, enters a folder a rule skips or files elsewhere,
-  has an unknown working directory or more than one session id, or is or holds
-  a subagent. Pauses apply as in automatic capture.
+  that started in that project. It checks folders as automatic capture does,
+  so reads of OS and temp folders do not count. The whole session stays on the
+  machine when a timed line falls outside those UTC dates or has no time zone,
+  when the session reaches a folder automatic capture would hold or one filed
+  in another space (the error names that folder), has an unknown working
+  directory or more than one session id, or is or holds a subagent. Pauses
+  apply as in automatic capture, and a title set between dated lines is kept.
+  `okwow-capture upload` refuses a session last written more than 30 days
+  ago, the days automatic capture remembers, and points to `history`.
 - **Mistral Vibe, by hand.** Vibe sessions are not captured or retried
   automatically. `okwow-capture upload --harness vibe <session folder>` sends
   one; add `--dry-run` to write it out as one JSONL file instead. Exported
