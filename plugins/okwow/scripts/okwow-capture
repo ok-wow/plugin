@@ -1287,7 +1287,7 @@ def upload(
     key = key or session_key(app, app.file_id(path))
     start = start or session_start(app.file_start(path))
     if not (state()["sessions"].get(key) or {}).get("eligible_at"):
-        note(key, app, path, eligible_at=time.time())
+        note(key, app, path, start=start, eligible_at=time.time())
     mcp = MCP(server(), app.name)
     settings = mcp.call("get_session_capture", {"start": start})
     if settings.get("action") != "send":
