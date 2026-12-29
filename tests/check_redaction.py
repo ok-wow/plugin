@@ -31,11 +31,19 @@ def main() -> int:
         failed = False
         for harness, name in (("claude", "planted-secrets.jsonl"), ("codex", "planted-secrets-codex.jsonl")):
             session = Path(home, name)
-            session.write_text(fixture(name), encoding="utf-8")
-            sent = subprocess.run(
+            text = fixture(name)
+            if harness == "claude":
+                title = f"deploy {secrets['aws']} with {secrets['gh']} for {secrets['slack']}"
+                text += json.dumps({"type": "custom-title", "customTitle": title, "sessionId": "s1"}) + "\n"
+            session.write_text(text, encoding="utf-8")
+            run = subprocess.run(
                 [sys.executable, str(CAPTURE), "upload", "--dry-run", "--harness", harness, str(session)],
                 capture_output=True, text=True, env=env, check=True,
-            ).stdout
+            )
+            sent = run.stdout + run.stderr
+            if harness == "claude" and json.loads(run.stderr).get("title", "").count("[REDACTED") != 3:
+                print(f"FAIL {harness}: the session title is sent unredacted: {run.stderr}")
+                failed = True
             leaks = sorted(name for name, value in secrets.items() if value in sent)
             cut = sorted(name for name, value in kept.items() if value not in sent)
             if cut:
