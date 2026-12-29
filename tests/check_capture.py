@@ -1296,6 +1296,40 @@ def main() -> int:
              submodule_body[-400:])
 
         fake.reset()
+        nested_clone = app / "vendor" / "other"
+        nested_clone.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(nested_clone)], check=True)
+        subprocess.run(["git", "-C", str(nested_clone), "remote", "add", "origin",
+                        "https://github.com/acme/secret-nested"], check=True)
+        nested_sub_src = home.repo("nested-sub-lib", "https://github.com/acme/secret-lib")
+        subprocess.run([*git, "-C", str(nested_sub_src), "commit", "-q", "--allow-empty", "-m", "lib"], check=True)
+        subprocess.run([*git, "-C", str(nested_clone), "commit", "-q", "--allow-empty", "-m", "other"], check=True)
+        subprocess.run(
+            [*git, "-C", str(nested_clone), "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+             str(nested_sub_src), "deps/x"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(nested_clone / "deps" / "x"), "remote", "set-url", "origin",
+             "https://github.com/acme/secret-lib"],
+            check=True,
+        )
+        nested_sub_file = nested_clone / "deps" / "x" / "notes.txt"
+        nested_sub_file.write_text("nested-submodule\n")
+        nested_sub_session = home.projects / "s5nsub.jsonl"
+        nested_sub_session.write_text(
+            claude_turn("s5nsub", "2026-11-01T10:00:00Z", "user", "nested-submodule-clean-turn")
+            + claude_turn("s5nsub", "2026-11-01T10:01:00Z", "user", "nested-submodule-crossing-turn")
+            + read_call("s5nsub", "2026-11-01T10:01:05Z", "tu-nsub", str(nested_sub_file)))
+        home.fire("SessionEnd", "s5nsub", nested_sub_session, app)
+        wait(lambda: "create_content" in fake.tools())
+        nested_sub_body = b"".join(fake.puts).decode()
+        case("a turn reading a submodule of an excluded nested clone is held",
+             "nested-submodule-clean-turn" in nested_sub_body
+             and "nested-submodule-crossing-turn" not in nested_sub_body,
+             nested_sub_body[-400:])
+
+        fake.reset()
         link_parent = home.projects / "s5link.jsonl"
         link_subagents = home.projects / "s5link" / "subagents"
         link_subagents.mkdir(parents=True)
