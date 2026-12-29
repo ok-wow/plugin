@@ -69,6 +69,7 @@ CONFIG_FILE = CONFIG_DIR / "capture.json"
 LEGACY_TOKEN_FILE = CONFIG_DIR / "capture-token.json"
 LEGACY_ASKED_FILE = CONFIG_DIR / "capture-asked"
 STATE_FILE = STATE_DIR / "capture-state.json"
+CONSENT_ASKED_FILE = STATE_DIR / "consent-asked.json"
 LOCK_FILE = STATE_DIR / "capture.lock"
 SWEEP_LOCK_FILE = STATE_DIR / "capture-sweep.lock"
 LOG_FILE = STATE_DIR / "capture.log"
@@ -540,15 +541,24 @@ def html_escape(text: str) -> str:
 def describe(settings: dict[str, Any], html: bool = False) -> str:
     where = (settings.get("in") or {}).get("label") or "your default space"
     link = settings.get("settings_url") or ""
-    if settings.get("action") != "send":
-        text = ("Session capture is paused in okWOW, or skips sessions unless a rule for the folder "
-                "or repository they start in sends them.")
-    else:
+    reason = settings.get("reason")
+    if settings.get("action") == "send":
         text = (f"Your agent sessions are saved as your own chats in {where}, unless a rule in okWOW for "
                 "the folder or repository they start in sends them elsewhere or skips them. "
                 "okWOW summarizes them and learns from them, like a chat in the app.")
+        short = f"Your agent sessions now save to {where}."
+    elif reason == "paused":
+        text = "Session capture is paused in okWOW."
+        short = "Session capture is paused."
+    elif reason == "unapproved":
+        text = ("Sessions are sent only for folders or repositories you approve in okWOW; "
+                "ask your coding agent to add a rule for a folder or repository.")
+        short = "Sessions are sent only for folders you approve."
+    else:
+        text = ("Session capture skips sessions unless a rule for the folder "
+                "or repository they start in sends them.")
+        short = "Only approved folders are sent."
     if html:
-        short = f"Your agent sessions now save to {where}." if settings.get("action") == "send" else "Session capture is paused."
         safe = html_escape(link).replace('"', "&quot;")
         return html_escape(short) + (f'<br><a href="{safe}">Change this in okWOW</a>' if link else "")
     return f"{text} Change this at {link}" if link else text
@@ -949,6 +959,341 @@ def entry_tool_calls(agent: str, entry: dict[str, Any]) -> Iterator[tuple[str, b
                 yield call_id, touches_secrets(tool_input_text(arguments))
 
 
+ABS_PATH = re.compile(r"(?:^|[\s'\"=:,(])((?:/|~/)[A-Za-z0-9._+@/-]+)")
+PATH_KEYS = {"file_path", "path", "notebook_path", "workdir", "cwd", "dir", "directory", "root", "target"}
+CMD_KEYS = {"command", "cmd"}
+SYSTEM_ROOTS = ("/dev", "/usr", "/bin", "/sbin", "/System", "/Library", "/etc", "/proc", "/sys")
+NON_REPO_ROOTS = ("/opt", "/nix", "/Applications")
+TEMP_ROOTS = ("/tmp", "/private/tmp", "/var", "/private/var")
+CONSENT_CACHE_SECONDS = 86400
+
+
+def _extract_input_paths(value: Any, base_dir: str) -> Iterator[str]:
+    if isinstance(value, str):
+        for match in ABS_PATH.findall(value):
+            yield match
+    elif isinstance(value, list):
+        for item in value:
+            yield from _extract_input_paths(item, base_dir)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(item, str):
+                yield from _extract_input_paths(item, base_dir)
+            elif key in PATH_KEYS and item.strip():
+                raw = item.strip()
+                yield raw if raw.startswith(("/", "~/")) else os.path.join(base_dir, raw)
+            elif key in CMD_KEYS:
+                for match in ABS_PATH.findall(item):
+                    yield match
+
+
+def entry_paths(agent: str, entry: dict[str, Any], base_dir: str) -> list[str]:
+    found: list[str] = []
+    if agent == "claude":
+        cwd = entry.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            found.append(cwd.strip())
+            base_dir = cwd.strip()
+        if entry.get("type") == "assistant":
+            content = (entry.get("message") or {}).get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        found.extend(_extract_input_paths(block.get("input"), base_dir))
+    elif agent == "codex" and entry.get("type") == "response_item":
+        payload = entry.get("payload") or {}
+        if payload.get("type") in ("function_call", "custom_tool_call"):
+            arguments = payload.get("arguments") or payload.get("input") or ""
+            with contextlib.suppress(ValueError, TypeError):
+                arguments = json.loads(arguments)
+            found.extend(_extract_input_paths(arguments, base_dir))
+    return found
+
+
+def existing_dir(raw_path: str) -> Optional[str]:
+    try:
+        return _existing_dir(raw_path)
+    except (OSError, ValueError):
+        return None
+
+
+def _existing_dir(raw_path: str) -> Optional[str]:
+    expanded = os.path.expanduser(raw_path)
+    if not os.path.isabs(expanded):
+        return None
+    home_real = Path(os.path.realpath(Path.home()))
+    candidate = Path(expanded)
+    for _ in range(6):
+        if candidate.exists() or candidate.is_symlink():
+            real = Path(os.path.realpath(candidate))
+            if real.is_file():
+                real = real.parent
+            if not real.is_dir() or real == Path("/") or real == home_real:
+                return None
+            return str(real)
+        parent = candidate.parent
+        if parent == candidate or parent == Path("/") or parent == home_real:
+            return None
+        candidate = parent
+    return None
+
+
+def is_soft_root(folder: str) -> bool:
+    path = Path(folder)
+    home_real = Path(os.path.realpath(Path.home()))
+    if path.is_relative_to(home_real):
+        rel = path.relative_to(home_real)
+        if rel.parts and rel.parts[0].startswith("."):
+            return True
+    return any(path == root or path.is_relative_to(root) for root in (Path(r) for r in NON_REPO_ROOTS))
+
+
+@functools.lru_cache(maxsize=None)
+def git_top(folder: str) -> str:
+    return git(folder, "rev-parse", "--show-toplevel")
+
+
+@functools.lru_cache(maxsize=None)
+def git_superproject(folder: str) -> str:
+    return git(folder, "rev-parse", "--show-superproject-working-tree")
+
+
+def in_scope_repo(folder: str, scope_root: Path) -> bool:
+    top = git_top(folder)
+    if not top or Path(os.path.realpath(top)) == scope_root:
+        return True
+    superproject = git_superproject(folder)
+    if not superproject:
+        return False
+    real_super = Path(os.path.realpath(superproject))
+    if not (real_super == scope_root or real_super.is_relative_to(scope_root)):
+        return False
+    return in_scope_repo(str(real_super), scope_root)
+
+
+def is_ignored_dir(folder: str, scope_root: Path) -> bool:
+    path = Path(folder)
+    if path == scope_root or path.is_relative_to(scope_root):
+        return in_scope_repo(folder, scope_root)
+    ignored = [Path(r) for r in SYSTEM_ROOTS]
+    for extra in (CONFIG_DIR, STATE_DIR, *[d for a in APPS.values() for d in a.session_dirs()]):
+        with contextlib.suppress(OSError):
+            ignored.append(Path(os.path.realpath(extra)))
+    if any(path == root or path.is_relative_to(root) for root in ignored):
+        return True
+    if is_soft_root(folder):
+        return not bool(git_top(folder))
+    temp_roots = [Path(r) for r in TEMP_ROOTS]
+    if any(path == root or path.is_relative_to(root) for root in temp_roots):
+        if path.parent == scope_root.parent or bool(git_top(folder)):
+            return False
+        return True
+    return False
+
+
+def external_allowed(other: dict[str, str], reply: dict[str, Any]) -> bool:
+    if other.get("repository_root") and not is_soft_root(other["folder"]):
+        return reply.get("action") == "send"
+    return not (reply.get("action") == "skip" and reply.get("reason") == "rule")
+
+
+def is_user_turn(agent: str, entry: dict[str, Any]) -> bool:
+    if agent == "claude":
+        if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
+            return False
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, str):
+            text = _TAG_BLOCK.sub("", content).strip()
+            return bool(text and not text.startswith("<"))
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = _TAG_BLOCK.sub("", block.get("text", "")).strip()
+                    if text and not text.startswith("<"):
+                        return True
+        return False
+    if agent == "codex" and entry.get("type") == "response_item":
+        payload = entry.get("payload") or {}
+        if payload.get("type") == "message" and payload.get("role") == "user":
+            for block in payload.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "input_text":
+                    text = _TAG_BLOCK.sub("", block.get("text", "")).strip()
+                    if text and not text.startswith(("# AGENTS.md", "<")):
+                        return True
+    return False
+
+
+def mixed_project_cutoff(
+    agent: str,
+    entries: list[dict[str, Any]],
+    start: dict[str, str],
+    policy_check: Callable[[dict[str, str]], bool],
+    flags: Optional[list[bool]] = None,
+) -> tuple[Optional[int], Optional[dict[str, str]]]:
+    scope_root = Path(os.path.realpath(start.get("repository_root") or start["folder"]))
+    last_turn = 0
+    for idx, entry in enumerate(entries):
+        if is_user_turn(agent, entry):
+            last_turn = idx
+        if flags and flags[idx]:
+            continue
+        for raw_path in entry_paths(agent, entry, start["folder"]):
+            folder = existing_dir(raw_path)
+            if not folder or is_ignored_dir(folder, scope_root):
+                continue
+            try:
+                other = session_start(folder)
+            except (CaptureError, OSError):
+                continue
+            if not policy_check(other):
+                return last_turn, other
+    return None, None
+
+
+def read_entries(path: Path) -> tuple[list[dict[str, Any]], int]:
+    entries = []
+    size = 0
+    with path.open("rb") as f:
+        for raw in f:
+            size += len(raw)
+            try:
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries, size
+
+
+def first_time(entries: list[dict[str, Any]]) -> Optional[datetime]:
+    return next((at for at in map(entry_time, entries) if at is not None), None)
+
+
+def turn_at(agent: str, entries: list[dict[str, Any]], at: datetime) -> int:
+    turn = 0
+    for idx, entry in enumerate(entries):
+        found = entry_time(entry)
+        if found is not None and found > at:
+            break
+        if is_user_turn(agent, entry):
+            turn = idx
+    return turn
+
+
+def linked_entries(app: "App", path: Path) -> Iterator[tuple[Path, list[dict[str, Any]]]]:
+    for linked in sorted(path.glob("*.jsonl")) if path.is_dir() else []:
+        with contextlib.suppress(CaptureError, OSError):
+            yield linked, read_entries(session_file(app, linked))[0]
+
+
+def linked_flags(
+    entries: list[dict[str, Any]], pauses: Optional[list[tuple[datetime, Optional[datetime]]]]
+) -> Optional[list[bool]]:
+    try:
+        return pause_flags(entries, pauses) if pauses else None
+    except CaptureError:
+        return None
+
+
+def delegation_cutoff(
+    app: "App",
+    entries: list[dict[str, Any]],
+    subagents: Path,
+    start: dict[str, str],
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+    skip: Optional[Path] = None,
+) -> tuple[Optional[int], Optional[dict[str, str]]]:
+    found: tuple[Optional[int], Optional[dict[str, str]]] = (None, None)
+    for linked, sub_entries in linked_entries(app, subagents):
+        if linked == skip or not sub_entries:
+            continue
+        flags = linked_flags(sub_entries, pauses)
+        cut, other = mixed_project_cutoff(app.name, sub_entries, start, policy_check, flags)
+        if cut is None:
+            continue
+        began = first_time(sub_entries)
+        turn = turn_at(app.name, entries, began) if began else 0
+        if found[0] is None or turn < found[0]:
+            found = (turn, other)
+    return found
+
+
+_PARENT_SCANS: dict[tuple[str, int, int], Optional[tuple[
+    list[dict[str, Any]],
+    tuple[Optional[int], Optional[dict[str, str]]],
+    list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]],
+]]] = {}
+
+
+def parent_scan(
+    app: "App",
+    parent: Path,
+    subagents: Path,
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+) -> Optional[tuple[
+    list[dict[str, Any]],
+    tuple[Optional[int], Optional[dict[str, str]]],
+    list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]],
+]]:
+    try:
+        key = (str(parent), parent.stat().st_mtime_ns, subagents.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key in _PARENT_SCANS:
+        return _PARENT_SCANS[key]
+    try:
+        entries = read_entries(session_file(app, parent))[0]
+        start = session_start(app.file_start(parent))
+    except (CaptureError, OSError):
+        _PARENT_SCANS[key] = None
+        return None
+    if not entries:
+        _PARENT_SCANS[key] = None
+        return None
+    flags = linked_flags(entries, pauses)
+    parent_cut = mixed_project_cutoff(app.name, entries, start, policy_check, flags)
+    siblings: list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]] = []
+    for linked, sub_entries in linked_entries(app, subagents):
+        if not sub_entries:
+            continue
+        cut, other = mixed_project_cutoff(
+            app.name, sub_entries, start, policy_check, linked_flags(sub_entries, pauses)
+        )
+        if cut is None:
+            continue
+        began = first_time(sub_entries)
+        siblings.append((linked, began, other))
+    found = (entries, parent_cut, siblings)
+    _PARENT_SCANS[key] = found
+    return found
+
+
+def parent_cutoff_time(
+    app: "App",
+    path: Path,
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+) -> tuple[Optional[datetime], Optional[dict[str, str]]]:
+    parent = path.parent.parent.with_suffix(".jsonl")
+    scanned = parent_scan(app, parent, path.parent, policy_check, pauses)
+    if scanned is None:
+        return None, None
+    entries, parent_cut, siblings = scanned
+    cuts = [parent_cut]
+    for linked, began, other in siblings:
+        if linked == path:
+            continue
+        turn = turn_at(app.name, entries, began) if began else 0
+        cuts.append((turn, other))
+    found = [(cut, other) for cut, other in cuts if cut is not None]
+    if not found:
+        return None, None
+    cut, other = min(found, key=lambda item: item[0])
+    return first_time(entries[cut:]) or first_time(entries), other
+
+
 class Session:
     def __init__(
         self,
@@ -956,6 +1301,8 @@ class Session:
         path: Path,
         pauses: Optional[list[tuple[datetime, Optional[datetime]]]] = None,
         keep_lines: bool = True,
+        start: Optional[dict[str, str]] = None,
+        policy_check: Optional[Callable[[dict[str, str]], bool]] = None,
     ) -> None:
         self.agent = app.agent
         self.id = ""
@@ -965,21 +1312,32 @@ class Session:
         self.last_entry_at: Optional[datetime] = None
         self.source_bytes = 0
         self.lines: list[str] = []
+        self.is_subagent = app.name == "claude" and path.parent.name == "subagents"
+        self._subagent_stem = path.stem
+        self.held_mixed_project = False
+        self.held_start: Optional[dict[str, str]] = None
         self._secret_calls: set[str] = set()
         self._paused_calls: set[str] = set()
         self._paused_titles: set[str] = set()
         self.paused = False
-        entries = []
-        with path.open("rb") as f:
-            for raw in f:
-                self.source_bytes += len(raw)
-                try:
-                    entry = json.loads(raw.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(entry, dict):
-                    entries.append(entry)
+        entries, self.source_bytes = read_entries(path)
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
+        if start and policy_check and entries:
+            cuts = [mixed_project_cutoff(app.name, entries, start, policy_check, flags)]
+            if self.is_subagent:
+                held_from, other = parent_cutoff_time(app, path, policy_check, pauses)
+                began = first_time(entries)
+                if held_from is not None and (began is None or began >= held_from):
+                    cuts.append((0, other))
+            elif app.name == "claude":
+                cuts.append(delegation_cutoff(app, entries, path.with_suffix("") / "subagents", start, policy_check, pauses))
+            found = [(cut, other) for cut, other in cuts if cut is not None]
+            cutoff, offending = min(found, key=lambda item: item[0]) if found else (None, None)
+            if cutoff is not None:
+                self.held_mixed_project = True
+                self.held_start = offending
+                entries = entries[:cutoff]
+                flags = flags[:cutoff]
         for entry, paused in zip(entries, flags):
             if paused and not (app.name == "codex" and entry.get("type") == "session_meta"):
                 self.paused = self.paused or entry_time(entry) is not None
@@ -1016,9 +1374,15 @@ class Session:
                 return None
             self.title = redact(entry.get("customTitle") or "") or self.title
             return {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
-        if entry.get("isSidechain"):
+        if entry.get("isSidechain") and not self.is_subagent:
             return None
-        self.id = self.id or entry.get("sessionId", "")
+        if not self.id:
+            base_id = entry.get("sessionId", "")
+            if self.is_subagent:
+                agent_id = entry.get("agentId") or self._subagent_stem
+                self.id = f"{base_id}:{agent_id}" if base_id else agent_id
+            else:
+                self.id = base_id
         for call_id, secret in entry_tool_calls("claude", entry):
             if secret:
                 self._secret_calls.add(call_id)
@@ -1047,7 +1411,10 @@ class Session:
                 if not kept_blocks:
                     return None
                 entry = {**entry, "message": {**message, "content": kept_blocks}}
-        return {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
+        kept = {k: v for k, v in entry.items() if k in KEEP_CLAUDE_FIELDS}
+        if self.is_subagent:
+            kept.pop("isSidechain", None)
+        return kept
 
     def _codex(self, entry: dict[str, Any]) -> Optional[dict[str, Any]]:
         payload = entry.get("payload") or {}
@@ -1182,6 +1549,12 @@ def _claude_dirs() -> list[Path]:
 
 
 def _claude_hook_start(app: App, event: dict[str, Any], env: Mapping[str, str], path: Path) -> str:
+    if path.parent.name == "subagents" or event.get("agent_id"):
+        with contextlib.suppress(CaptureError, OSError):
+            found = _claude_file_start(session_file(app, path))
+            if found:
+                return found
+        return event.get("cwd") or ""
     # EXTERNAL(Claude Code): CLAUDE_PROJECT_DIR stays the start folder while the
     # session's cwd moves
     return env.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or ""
@@ -1266,6 +1639,8 @@ SKIP_REASONS = {
     "paused": "session capture is paused in okWOW",
     "rule": "okWOW's rule for sessions started in {} is Don't send",
     "default": "sessions started in {} match no rule, and Everything else is Don't send in okWOW",
+    "unapproved": "no rule in okWOW covers sessions started in {}; approve its folder or repository to send it",
+    "mixed_project": "sessions started in {} crossed into an excluded or unapproved project and are held locally",
     None: "okWOW's settings skip sessions started in {}",
 }
 
@@ -1293,11 +1668,27 @@ def upload(
     if settings.get("action") != "send":
         log(f"skip {key}: {SKIP_REASONS.get(settings.get('reason'), SKIP_REASONS[None]).format(start['folder'])}")
         mark(key, app, path, start=start, skipped="skip", skip_reason=settings.get("reason") or "rule",
-             eligible_at=None)
+             held_reason=None, held_start=None, eligible_at=None)
         return None
     if not (settings.get("in") or {}).get("id"):
         raise CaptureError(f"okWOW has no space to save sessions to; choose one at {settings.get('settings_url')}")
-    session = Session(app, path, read_pauses(settings))
+    policy_cache: dict[tuple[str, bool], bool] = {
+        (start.get("repository") or start.get("repository_root") or start["folder"], is_soft_root(start["folder"])): True
+    }
+
+    def check_external(other: dict[str, str]) -> bool:
+        cache_key = (other.get("repository") or other.get("repository_root") or other["folder"], is_soft_root(other["folder"]))
+        if cache_key not in policy_cache:
+            reply = mcp.call("get_session_capture", {"start": other})
+            policy_cache[cache_key] = external_allowed(other, reply)
+        return policy_cache[cache_key]
+
+    session = Session(app, path, read_pauses(settings), start=start, policy_check=check_external)
+    if session.held_mixed_project and not session.first_prompt:
+        log(f"skip {key}: {SKIP_REASONS['mixed_project'].format(start['folder'])}")
+        mark(key, app, path, start=start, skipped="skip", skip_reason="mixed_project",
+             held_reason="mixed_project", held_start=session.held_start, eligible_at=None)
+        return None
     if session.paused and not (session.id and session.first_prompt):
         log(f"skip {key}: written while capture was paused")
         mark(key, app, path, start=start, skipped="skip", skip_reason="paused", eligible_at=None)
@@ -1325,9 +1716,11 @@ def upload(
         "eligible_at": eligible_at, "bytes": len(payload), "source_bytes": session.source_bytes,
         "last_entry_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
     }
-    mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None, eligible_at=None,
-         receipt=evidence)
-    log(f"uploaded {key} as {receipt.get('id')}" + (" (nothing new)" if receipt.get("duplicate") else ""))
+    held = "mixed_project" if session.held_mixed_project else None
+    mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None,
+         held_reason=held, held_start=session.held_start if held else None, eligible_at=None, receipt=evidence)
+    note_text = " (held turns after excluded project)" if held else (" (nothing new)" if receipt.get("duplicate") else "")
+    log(f"uploaded {key} as {receipt.get('id')}{note_text}")
     return receipt
 
 
@@ -1369,7 +1762,10 @@ def sweep(idle_minutes: Optional[float] = None, only: Optional[str] = None) -> N
 # _sweep, watch, memory_block, command_mcp and login's callback, so that catching every
 # error there reads as the rule: log it, never fail the user's session or the next upload
 def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
+    _PARENT_SCANS.clear()
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
+    still_unapproved: set[str] = set()
+    held_checked: dict[tuple[str, str], bool] = {}
     for key, record in list(state()["sessions"].items()):
         if only and key != only:
             continue
@@ -1379,12 +1775,37 @@ def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
         except OSError:
             continue
         app = APPS.get(record.get("harness", ""))
-        if app is None or time.time() - modified < idle or handled(record, modified):
+        is_unapproved = record.get("skip_reason") == "unapproved"
+        is_mixed = record.get("held_reason") == "mixed_project"
+        if app is None or time.time() - modified < idle:
             continue
+        if handled(record, modified) and not (is_unapproved or is_mixed):
+            continue
+        start = record.get("start")
+        start_key = json.dumps(start, sort_keys=True) if start else ""
+        if is_unapproved and start_key and start_key in still_unapproved:
+            continue
+        if is_mixed and handled(record, modified):
+            offending = record.get("held_start")
+            if not offending:
+                continue
+            check_key = (app.name, json.dumps(offending, sort_keys=True))
+            if check_key not in held_checked:
+                try:
+                    reply = MCP(server(), app.name).call("get_session_capture", {"start": offending})
+                    held_checked[check_key] = external_allowed(offending, reply)
+                except Exception as error:  # noqa: BLE001
+                    log(f"error {key}: {error}")
+                    continue
+            if not held_checked[check_key]:
+                continue
         try:
-            upload(app, path, record.get("start"), key)
+            upload(app, path, start, key)
         except Exception as error:  # noqa: BLE001
             log(f"error {key}: {error}")
+            continue
+        if start_key and (state()["sessions"].get(key) or {}).get("skip_reason") == "unapproved":
+            still_unapproved.add(start_key)
 
 
 def watch_lock(key: str) -> Path:
@@ -1578,6 +1999,40 @@ MEMORY_SWITCHES: dict[str, tuple[Callable[[], Path], Callable[[Path], Optional[b
 }
 
 
+CONSENT_PROMPT = (
+    "okWOW session capture has no rule for this folder or repository yet, so sessions started here "
+    "are held locally and not sent. Ask the user once whether to send sessions from here to an okWOW "
+    "space or skip them (use the okwow capture skill: get_session_capture, list_spaces, "
+    "set_session_capture_rule)."
+)
+
+
+def consent_block(app: App, start: Optional[dict[str, str]]) -> str:
+    if not start:
+        return ""
+    place = start.get("repository") or start["folder"]
+    asked = read_json(CONSENT_ASKED_FILE, {}, private=True)
+    cached = asked.get(place)
+    if isinstance(cached, (int, float)):
+        return ""
+    if isinstance(cached, dict):
+        if cached.get("reason") == "unapproved":
+            return ""
+        if time.time() - float(cached.get("at") or 0) < CONSENT_CACHE_SECONDS:
+            return ""
+    try:
+        settings = MCP(server(), app.name, timeout=FIRST_INDEX_TIMEOUT).call("get_session_capture", {"start": start})
+    except Exception as error:  # noqa: BLE001
+        log(f"consent ({app.name}): {error}")
+        return ""
+    reason = settings.get("reason") if settings.get("action") == "skip" else "send"
+    with locked():
+        asked = read_json(CONSENT_ASKED_FILE, {}, private=True)
+        asked[place] = {"at": time.time(), "reason": reason}
+        write_json(CONSENT_ASKED_FILE, asked, private=True)
+    return CONSENT_PROMPT if reason == "unapproved" else ""
+
+
 # TODO: add a check_capture case that a hook whose work raises still exits 0 and prints
 # nothing, so that a bug in capture can never fail or hold up the user's session
 def hook() -> None:
@@ -1587,7 +2042,15 @@ def hook() -> None:
         return
     name = event.get("hook_event_name", "")
     session_id = event.get("session_id") or ""
-    path = event.get("transcript_path") or ""
+    if name == "SubagentStop":
+        path = event.get("agent_transcript_path") or event.get("transcript_path") or ""
+        agent_id = event.get("agent_id") or (Path(path).stem if path else "")
+        if session_id and agent_id:
+            session_id = f"{session_id}:{agent_id}"
+        elif agent_id:
+            session_id = agent_id
+    else:
+        path = event.get("transcript_path") or ""
     app = detect(Path(path) if path else None, os.environ)
     if app is None:
         return
@@ -1598,14 +2061,24 @@ def hook() -> None:
     key = session_key(app, session_id) if session_id else ""
     if key:
         remember(app, session_id, path, event)
-    if name == "SessionEnd" and key:
+    if name in ("SessionEnd", "SubagentStop") and key:
         spawn("sweep", "--idle-minutes", "0", "--only", key)
     elif name == "Stop" and key and not watching(key):
         spawn("watch", key)
     elif name == "SessionStart":
+        parts = []
         if memory_settings(app.name).get("on"):
+            parts.append(memory_block(app.name))
+        start = (state()["sessions"].get(key) or {}).get("start") if key else None
+        if not start:
+            with contextlib.suppress(CaptureError, OSError):
+                start = session_start(app.hook_start(app, event, os.environ, Path(path)))
+        prompt = consent_block(app, start)
+        if prompt:
+            parts.append(prompt)
+        if parts:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                                     "additionalContext": memory_block(app.name)}}))
+                                                     "additionalContext": "\n\n".join(parts)}}))
         spawn("sweep")
 
 
@@ -1810,6 +2283,8 @@ COVERAGE_STATES = {
     "pending": "not sent, not idle yet",
     "overdue": "not sent though idle, and capture never tried",
     "stalled": "capture tried to send it and got no receipt",
+    "pending_consent": "held: waiting for your approval for its folder or repository",
+    "held_mixed_project": "held: crossed into an excluded or unapproved project",
     "excluded_paused": "skipped: capture was paused",
     "excluded_rule": "skipped: a rule says Don't send",
     "excluded_default": "skipped: no rule, and Everything else is Don't send",
@@ -1833,15 +2308,22 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
     if record is None:
         return "unseen"
     receipt = record.get("receipt")
-    if receipt and receipt.get("source_bytes", 0) >= size:
+    held = record.get("held_reason") == "mixed_project"
+    if receipt and not held and receipt.get("source_bytes", 0) >= size:
         return "complete"
     if not record.get("start") and not receipt:
         return "unknown_scope"
     if record.get("eligible_at"):
         return "stalled"
+    if held:
+        return "held_mixed_project"
     if record.get("skipped") and (not receipt or handled(record, modified)):
-        return f"excluded_{record.get('skip_reason')}" if record.get("skip_reason") in ("paused", "rule", "default") \
-            else "excluded_unrecorded"
+        reason = record.get("skip_reason")
+        if reason == "unapproved":
+            return "pending_consent"
+        if reason == "mixed_project":
+            return "held_mixed_project"
+        return f"excluded_{reason}" if reason in ("paused", "rule", "default") else "excluded_unrecorded"
     if receipt:
         return "late_pending" if now - modified < idle else "late"
     if record.get("chat"):

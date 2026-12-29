@@ -108,8 +108,9 @@ minutes; if you resume it, the new turns are added to the same chat.
 There is nothing to set up. The first session in each app after you install
 the plugin opens okWOW in your browser once to sign that app in, the same
 sign-in its okWOW tools use. From then on each session is routed by where it
-started: its folder, and inside git its remote and repository root. With no
-rules, sessions go to your default space
+started: its folder, and inside git its remote and repository root. A session
+is sent only when a rule covers its folder or repository; unapproved folders
+are held locally until you add a rule
 ([Choose where sessions go](#choose-where-sessions-go)). Ask your agent "are my
 sessions going to okWOW?" for the current state.
 
@@ -131,14 +132,39 @@ sessions going to okWOW?" for the current state.
 - **Paused means never sent.** okWOW keeps every time you paused capture.
   Lines a session wrote while capture was paused are left out of every later
   upload, and okWOW drops them again on import.
+- **Explicit folder approval and project boundaries.** A session is sent only
+  when a rule covers its folder or repository; unapproved folders are held
+  locally (and asked about once on session start) until you approve or dismiss
+  them. If a turn crosses into another git repository that is excluded or
+  unapproved, including one nested inside the start folder, or into a folder
+  an explicit rule skips (including via a symlink), that turn and everything
+  after it are held locally. A git submodule of the approved repository stays
+  in scope, because its superproject chain ends at that repository; a plain
+  nested clone is still looked up, and so is a submodule of that nested clone.
+  OS directories
+  (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
+  `/sys`), temp folders without a git repo, and non-repo dot-directories under
+  `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git
+  clones inside those dot-directories or toolchain roots (such as Homebrew or
+  `~/.nvm`) trigger the cutoff only when skipped by an explicit rule, so an
+  unapproved work clone kept there (for example under `/opt`) is sent with the
+  session unless a rule says Don't send. Subagents are checked on their own,
+  and the link holds both ways: a parent is cut at the turn that delegated to
+  a subagent that crossed a boundary, and a subagent started after its
+  parent's cutoff is held.
 - **Check what was saved.** `coverage` counts this machine's session files
   from the last 7 days against okWOW's receipts: complete, written to after
-  sending, waiting, skipped and why, and unknown. `--days` looks back up to
-  30 days. It works offline and prints counts only, never paths, ids or content.
+  sending, waiting, held for approval or project boundaries, skipped and why,
+  and unknown. `--days` looks back up to 30 days. It works offline and prints
+  counts only, never paths, ids or content.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
-  messages; a session your rules skip is never read further or sent.
+  messages; a session your rules skip is never read further or sent. To find
+  where a session crossed into another project, it then asks okWOW about each
+  other repository or folder the session's turns touched, sending that
+  folder, its repository root and its remote. Turns written while capture was
+  paused are not looked up.
   Repositories are named by their remote, with any credentials in the URL
   left out.
 - **One connection per app.** Each app signs in to okWOW once, under its own
