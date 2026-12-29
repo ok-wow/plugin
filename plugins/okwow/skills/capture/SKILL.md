@@ -11,9 +11,11 @@ when the session ends or after 30 idle minutes. The chat is private to the
 user, and the memories okWOW learns from it start as the user's own. Secrets
 are removed before upload, but do not paste them into a session.
 
-Each session is filed by where it started (its folder, or its repository): in
-the user's default space, unless their rules send it elsewhere or skip it.
-Filing a chat in a space does not share it with the space's members.
+Each session is filed by where it started (its folder, or its repository),
+and is sent only when a rule covers that folder or repository; unapproved
+folders are held locally until you add a rule or set "Everything else" to
+Don't send. Filing a chat in a space does not share it with the space's
+members.
 
 The command is the plugin's `scripts/okwow-capture`, at
 `../../scripts/okwow-capture` relative to this `SKILL.md`. Call it `$CAPTURE`
@@ -23,6 +25,13 @@ below.
 
 `python3 "$CAPTURE" status` says which apps are connected, where sessions go
 when no rule matches, and how many were saved.
+
+## Coverage
+
+`python3 "$CAPTURE" coverage [--days N] [--json]` counts this machine's session
+files against okWOW's receipts offline and prints counts and latency only,
+never paths, ids or content. `--days` is at most 30, the days capture remembers
+a session.
 
 ## Connect
 
@@ -65,7 +74,13 @@ To stop one app on this computer only, run its `login` command with
 ## Upload one session now
 
 `python3 "$CAPTURE" upload <session file>`, where the session file is the one
-your app keeps for the session. Add `--dry-run` to show the user exactly what
-would be sent.
+your app keeps for the session. Add `--dry-run` to inspect the locally redacted
+session offline (server pause windows are applied only during upload).
+
+Mistral Vibe sessions are sent only this way, with no hooks. Sign in once with
+`python3 "$CAPTURE" login --agent vibe`, then pass the session's folder, under
+`~/.vibe/logs/session`, and `--harness vibe`. With `--dry-run`, standard output
+is the session as one JSONL file. Subagent sessions and compacted sessions are
+refused.
 
 If capture seems to fail, its log is `~/.local/state/okwow/capture.log`.

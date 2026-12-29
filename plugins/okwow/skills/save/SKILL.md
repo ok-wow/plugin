@@ -108,9 +108,9 @@ offer to delete the private copy so search does not return both.
 ## Tasks
 
 `create_task` needs a space (`in`) and a title, in either mode. `owner` is
-optional and never a bare name; give work to someone else only when the user
-asks. `tracked: false` keeps a task off the team's board as your own
-checklist.
+optional: `me` for yourself; for anyone else find the person with
+`search_entities`. Give work to someone else only when the user asks.
+`tracked: false` keeps a task off the team's board as your own checklist.
 
 Before you work on a task (claim it, update its checklist, block, complete or
 drop it), read `references/tasks.md` and follow it.

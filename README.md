@@ -108,24 +108,72 @@ minutes; if you resume it, the new turns are added to the same chat.
 There is nothing to set up. The first session in each app after you install
 the plugin opens okWOW in your browser once to sign that app in, the same
 sign-in its okWOW tools use. From then on each session is routed by where it
-started: its folder, and inside git its remote and repository root. With no
-rules, sessions go to your default space
+started: its folder, and inside git its remote and repository root. A session
+is sent only when a rule covers its folder or repository; unapproved folders
+are held locally until you add a rule
 ([Choose where sessions go](#choose-where-sessions-go)). Ask your agent "are my
 sessions going to okWOW?" for the current state.
 
 - **Private to you.** A captured session is your chat; other members cannot
   open it.
+- **Paused capture stays on your machine.** Lines written while capture was
+  paused are left out of the upload. A record with no timestamp, such as a
+  session title, is treated as paused when any pause falls between the timed
+  lines around it, so a pause during a long idle gap can leave a resumed
+  session without that title.
 - **Secrets stay on your machine.** API keys and tokens for the common cloud,
   AI and developer services, JWTs, passwords, connection strings, credentials
   in URLs and headers, and the output of commands and files that hold
   credentials (`.env`, keys, `printenv`, `gh auth token`, Terraform state and
   more) are redacted before upload; okWOW redacts again before storing.
   System prompts and encrypted reasoning are never sent. Run
-  `upload <session file> --dry-run` to see exactly what would be sent.
+  `upload <session file> --dry-run` to inspect the locally redacted session
+  offline (it does not fetch server pause windows).
+- **Paused means never sent.** okWOW keeps every time you paused capture.
+  Lines a session wrote while capture was paused are left out of every later
+  upload, and okWOW drops them again on import.
+- **Explicit folder approval and project boundaries.** A session is sent only
+  when a rule covers its folder or repository; unapproved folders are held
+  locally (and asked about once on session start) until you approve or dismiss
+  them. If a turn crosses into another git repository that is excluded or
+  unapproved, including one nested inside the start folder, or into a folder
+  an explicit rule skips (including via a symlink), that turn and everything
+  after it are held locally. A git submodule of the approved repository stays
+  in scope, because its superproject chain ends at that repository; a plain
+  nested clone is still looked up, and so is a submodule of that nested clone.
+  OS directories
+  (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
+  `/sys`), temp folders without a git repo, and non-repo dot-directories under
+  `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git
+  clones inside those dot-directories or toolchain roots (such as Homebrew or
+  `~/.nvm`) trigger the cutoff only when skipped by an explicit rule, so an
+  unapproved work clone kept there (for example under `/opt`) is sent with the
+  session unless a rule says Don't send. Subagents are checked on their own,
+  and the link holds both ways: a parent is cut at the turn that delegated to
+  a subagent that crossed a boundary, and a subagent started after its
+  parent's cutoff is held.
+- **Check what was saved.** `coverage` counts this machine's session files
+  from the last 7 days against okWOW's receipts: complete, written to after
+  sending, waiting, held for approval or project boundaries, skipped and why,
+  and unknown. `--days` looks back up to 30 days. It works offline and prints
+  counts only, never paths, ids or content.
+- **Mistral Vibe, by hand.** Vibe sessions are not captured or retried
+  automatically. `okwow-capture upload --harness vibe <session folder>` sends
+  one; add `--dry-run` to write it out as one JSONL file instead. Exported
+  unified sessions carry per-turn timestamps and drop any turn whose span
+  overlaps a pause window. `meta.json` `end_time` is not a turn end. The
+  latest turn stays open unless `latestTurn.completedAt` is set. A turn with
+  no recorded end is refused when a pause starts after the turn began and no
+  later than the newest file write under the session folder. A pause that
+  starts after those files last changed does not refuse the upload.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's
-  messages; a session your rules skip is never read further or sent.
+  messages; a session your rules skip is never read further or sent. To find
+  where a session crossed into another project, it then asks okWOW about each
+  other repository or folder the session's turns touched, sending that
+  folder, its repository root and its remote. Turns written while capture was
+  paused are not looked up.
   Repositories are named by their remote, with any credentials in the URL
   left out.
 - **One connection per app.** Each app signs in to okWOW once, under its own
@@ -195,6 +243,22 @@ codex mcp add okwow --url https://api.okwow.ai/mcp
 codex mcp login okwow
 ```
 
+### Grok CLI
+
+```bash
+grok mcp add --transport http okwow https://api.okwow.ai/mcp
+grok mcp login okwow
+```
+
+### Antigravity CLI
+
+```bash
+agy mcp add okwow https://api.okwow.ai/mcp
+```
+
+Then run `/mcp` in `agy`, authenticate `okwow`, approve access in the browser
+and paste the code back.
+
 ### Claude (claude.ai and Claude Desktop)
 
 Open Customize → Connectors, choose Add custom connector, name it okWOW and
@@ -207,6 +271,23 @@ In ChatGPT settings, open Apps & Connectors, turn on developer mode under
 Advanced settings, and create a connector with the URL
 `https://api.okwow.ai/mcp` and OAuth authentication. Sign in to okWOW and
 approve access.
+
+### Which account and which approvals
+
+Each app signs in on its own, with the okWOW account the browser is signed in
+to at that moment. Check that it is the account whose spaces the agent should
+work in; to switch, sign the app in again after changing the account in the
+browser.
+
+A run nobody watches cannot approve a tool call, so allow the okWOW tools
+for it up front:
+
+- Claude Code: `claude -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__start_task,mcp__okwow__update_task,mcp__okwow__complete_task"`
+- Grok CLI: `grok -p "<prompt>" --allowedTools "mcp__okwow__list_tasks,mcp__okwow__start_task,mcp__okwow__update_task,mcp__okwow__complete_task"`
+- Codex: `codex exec -c 'mcp_servers.okwow.tools.list_tasks.approval_mode="approve"' -c 'mcp_servers.okwow.tools.start_task.approval_mode="approve"' -c 'mcp_servers.okwow.tools.update_task.approval_mode="approve"' -c 'mcp_servers.okwow.tools.complete_task.approval_mode="approve"' "<prompt>"`
+- Antigravity CLI: `agy --settings '{"permissions":{"allow":["mcp(okwow/list_tasks)","mcp(okwow/start_task)","mcp(okwow/update_task)","mcp(okwow/complete_task)"]}}' -p "<prompt>"`
+
+List every okWOW tool the run needs.
 
 ## Tools
 

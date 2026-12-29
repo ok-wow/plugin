@@ -14,7 +14,8 @@ variable; the `session` argument's own description names examples. Pass
 `{"id": "<that id>", "label": "<the repository or worktree you work in>"}`.
 Use the same id for the whole session. With it, a claim belongs to this
 session alone. Without it, every session on this connection shares one claim,
-so two of them can work the same task at once.
+so two of them can work the same task at once. Other apps and other people
+are refused either way, because each app signs in on its own.
 
 ## Find a task
 
@@ -29,6 +30,9 @@ blocked task until a person acts.
 Call `start_task` before any work. It takes the task's `id` and your
 `session`; send `todos` with `update_task`. `create_task` with
 `start: true` creates a task and claims it in one call.
+
+A task with no owner was handed to whoever takes it. Assign it to
+`me` first with `update_task`, so it shows as yours, then call `start_task`.
 
 - Refused because it is blocked: tell the user what the block says.
 - Refused because it is closed: `reopen` it only if the user wants it done
@@ -77,7 +81,8 @@ answers in okWOW and unblocks the task there; `list_tasks` then shows
 - `complete_task` with a `summary` and an `outcome` (`success`, `partial` or
   `failure`), and where they help `how` (the steps), `challenges` (how you
   checked it, what is unsure or unfinished) and `artifacts` (what the work
-  produced). Completing ends your claim.
+  produced in okWOW). Put a link to each other result, such as a pull request,
+  in `details.outputs`. Completing ends your claim.
 - `update_task` with action `drop` and a `reason` when the task should not be
   done.
 - `update_task` with action `reopen` on a closed task before you close it
@@ -88,6 +93,7 @@ what happened.
 
 ## Other changes
 
-`update_task` with action `assign` takes an `owner`, never a bare name: find
-the person with `search_entities`. Assign work to someone else only when the user asks.
-Action `set_due` takes `due_at`; leave `due_at` out to clear it.
+`update_task` with action `assign` takes an `owner`: `me` for yourself; for
+anyone else find the person with `search_entities`. Assign work to someone else
+only when the user asks. Action `set_due` takes `due_at`; leave `due_at` out to
+clear it.
