@@ -40,7 +40,7 @@ def main() -> int:
 
         def receipt(path: Path, covered: int, duplicate: bool = False) -> dict:
             return {"version": "4", "duplicate": duplicate, "at": NOW - HOUR, "eligible_at": NOW - HOUR - 30,
-                    "answer_at": NOW - HOUR - 120, "bytes": 1000, "source_bytes": covered}
+                    "last_entry_at": NOW - HOUR - 120, "bytes": 1000, "source_bytes": covered}
 
         start = {"folder": "/repo"}
         path = claude("complete")
@@ -70,6 +70,7 @@ def main() -> int:
             "skipped": "skip", "skip_reason": "unapproved",
         }
         record(claude("unknown-start"))
+        record(claude("unknown-start-after-try"), eligible_at=NOW - HOUR)
         record(claude("tried-and-failed"), start=start, eligible_at=NOW - HOUR)
         record(claude("retried-after-skip"), start=start, skipped="skip", skip_reason="rule", eligible_at=NOW - HOUR)
         record(claude("handled-without-receipt"), start=start, handled_at=NOW + HOUR)
@@ -117,20 +118,23 @@ def main() -> int:
         expected_states = {
             "complete": 1, "late": 2, "late_pending": 1, "unseen": 2, "pending_consent": 2,
             "held_mixed_project": 1, "excluded_paused": 1, "excluded_rule": 1, "excluded_unrecorded": 1,
-            "unknown_scope": 1, "stalled": 3, "overdue": 1, "legacy": 1, "unreadable": 1,
+            "unknown_scope": 2, "stalled": 3, "overdue": 1, "legacy": 1, "unreadable": 1,
         }
         checks = [
             ("each Claude Code session lands in the state its evidence supports",
              claude_report["states"] == expected_states, claude_report["states"]),
             ("a file with no prompt from the user is not counted as eligible",
-             (claude_report["eligible"], claude_report["ineligible"]) == (19, 1), claude_report),
-            ("a file last written before the window is left out", claude_report["files"] == 20, claude_report),
+             (claude_report["eligible"], claude_report["ineligible"]) == (20, 1), claude_report),
+            ("a file last written before the window is left out", claude_report["files"] == 21, claude_report),
             ("a session found in two files is counted as a duplicate", claude_report["duplicate_ids"] == 1, claude_report),
             ("a record whose file is gone is counted", claude_report["records_without_file"] == 1, claude_report),
             ("receipts give bytes, duplicates and latency",
              (claude_report["receipts"], claude_report["duplicate_receipts"], claude_report["sent_bytes"],
-              claude_report["seconds_from_answer"]["p50"], claude_report["seconds_from_eligible"]["p95"])
+              claude_report["seconds_from_last_entry"]["p50"], claude_report["seconds_from_eligible"]["p95"])
              == (7, 1, 7000, 120.0, 30.0), claude_report),
+            ("latency is measured from the last kept write, including older receipts",
+             "seconds from the last write" in text.stdout and "seconds_from_answer" not in run.stdout,
+             text.stdout),
             ("a skip after a receipt shows as excluded until the file is written again",
              claude_report["states"].get("excluded_rule") == 1 and claude_report["states"].get("late") == 2,
              claude_report["states"]),

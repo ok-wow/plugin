@@ -1076,11 +1076,26 @@ def git_top(folder: str) -> str:
     return git(folder, "rev-parse", "--show-toplevel")
 
 
+@functools.lru_cache(maxsize=None)
+def git_superproject(folder: str) -> str:
+    return git(folder, "rev-parse", "--show-superproject-working-tree")
+
+
+def in_scope_repo(folder: str, scope_root: Path) -> bool:
+    top = git_top(folder)
+    if not top or Path(os.path.realpath(top)) == scope_root:
+        return True
+    superproject = git_superproject(folder)
+    if not superproject:
+        return False
+    real_super = Path(os.path.realpath(superproject))
+    return real_super == scope_root or real_super.is_relative_to(scope_root)
+
+
 def is_ignored_dir(folder: str, scope_root: Path) -> bool:
     path = Path(folder)
     if path == scope_root or path.is_relative_to(scope_root):
-        top = git_top(folder)
-        return not top or Path(os.path.realpath(top)) == scope_root
+        return in_scope_repo(folder, scope_root)
     ignored = [Path(r) for r in SYSTEM_ROOTS]
     for extra in (CONFIG_DIR, STATE_DIR, *[d for a in APPS.values() for d in a.session_dirs()]):
         with contextlib.suppress(OSError):
@@ -1230,6 +1245,57 @@ def delegation_cutoff(
     return found
 
 
+_PARENT_SCANS: dict[tuple[str, int, int], Optional[tuple[
+    list[dict[str, Any]],
+    tuple[Optional[int], Optional[dict[str, str]]],
+    list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]],
+]]] = {}
+
+
+def parent_scan(
+    app: "App",
+    parent: Path,
+    subagents: Path,
+    policy_check: Callable[[dict[str, str]], bool],
+    pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
+) -> Optional[tuple[
+    list[dict[str, Any]],
+    tuple[Optional[int], Optional[dict[str, str]]],
+    list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]],
+]]:
+    try:
+        key = (str(parent), parent.stat().st_mtime_ns, subagents.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key in _PARENT_SCANS:
+        return _PARENT_SCANS[key]
+    try:
+        entries = read_entries(session_file(app, parent))[0]
+        start = session_start(app.file_start(parent))
+    except (CaptureError, OSError):
+        _PARENT_SCANS[key] = None
+        return None
+    if not entries:
+        _PARENT_SCANS[key] = None
+        return None
+    flags = linked_flags(entries, pauses)
+    parent_cut = mixed_project_cutoff(app.name, entries, start, policy_check, flags)
+    siblings: list[tuple[Path, Optional[datetime], Optional[dict[str, str]]]] = []
+    for linked, sub_entries in linked_entries(app, subagents):
+        if not sub_entries:
+            continue
+        cut, other = mixed_project_cutoff(
+            app.name, sub_entries, start, policy_check, linked_flags(sub_entries, pauses)
+        )
+        if cut is None:
+            continue
+        began = first_time(sub_entries)
+        siblings.append((linked, began, other))
+    found = (entries, parent_cut, siblings)
+    _PARENT_SCANS[key] = found
+    return found
+
+
 def parent_cutoff_time(
     app: "App",
     path: Path,
@@ -1237,18 +1303,16 @@ def parent_cutoff_time(
     pauses: Optional[list[tuple[datetime, Optional[datetime]]]],
 ) -> tuple[Optional[datetime], Optional[dict[str, str]]]:
     parent = path.parent.parent.with_suffix(".jsonl")
-    try:
-        entries = read_entries(session_file(app, parent))[0]
-        start = session_start(app.file_start(parent))
-    except (CaptureError, OSError):
+    scanned = parent_scan(app, parent, path.parent, policy_check, pauses)
+    if scanned is None:
         return None, None
-    if not entries:
-        return None, None
-    flags = linked_flags(entries, pauses)
-    cuts = [
-        mixed_project_cutoff(app.name, entries, start, policy_check, flags),
-        delegation_cutoff(app, entries, path.parent, start, policy_check, pauses, skip=path),
-    ]
+    entries, parent_cut, siblings = scanned
+    cuts = [parent_cut]
+    for linked, began, other in siblings:
+        if linked == path:
+            continue
+        turn = turn_at(app.name, entries, began) if began else 0
+        cuts.append((turn, other))
     found = [(cut, other) for cut, other in cuts if cut is not None]
     if not found:
         return None, None
@@ -1966,9 +2030,9 @@ def upload(
         return None
     path = session_file(app, path)
     key = key or session_key(app, app.file_id(path))
+    start = start or session_start(app.file_start(path))
     if not (state()["sessions"].get(key) or {}).get("eligible_at"):
         note(key, app, path, eligible_at=time.time())
-    start = start or session_start(app.file_start(path))
     mcp = MCP(server(), app.name)
     settings = mcp.call("get_session_capture", {"start": start})
     if settings.get("action") != "send":
@@ -2020,7 +2084,7 @@ def upload(
     evidence = {
         "version": receipt.get("version"), "duplicate": bool(receipt.get("duplicate")), "at": time.time(),
         "eligible_at": eligible_at, "bytes": len(payload), "source_bytes": session.source_bytes,
-        "answer_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
+        "last_entry_at": session.last_entry_at.timestamp() if session.last_entry_at else None,
     }
     held = "mixed_project" if session.held_mixed_project else None
     mark(key, app, path, start=start, chat=receipt.get("id"), skipped=None, skip_reason=None,
@@ -2068,6 +2132,7 @@ def sweep(idle_minutes: Optional[float] = None, only: Optional[str] = None) -> N
 # _sweep, watch, memory_block, command_mcp and login's callback, so that catching every
 # error there reads as the rule: log it, never fail the user's session or the next upload
 def _sweep(idle_minutes: Optional[float], only: Optional[str]) -> None:
+    _PARENT_SCANS.clear()
     idle = 60 * (idle_minutes if idle_minutes is not None else config().get("idle_minutes", DEFAULT_IDLE_MINUTES))
     still_unapproved: set[str] = set()
     held_checked: dict[tuple[str, str], bool] = {}
@@ -2616,6 +2681,8 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
     held = record.get("held_reason") == "mixed_project"
     if receipt and not held and receipt.get("source_bytes", 0) >= size:
         return "complete"
+    if not record.get("start") and not receipt:
+        return "unknown_scope"
     if record.get("eligible_at"):
         return "stalled"
     if held:
@@ -2631,8 +2698,6 @@ def coverage_state(record: Optional[dict[str, Any]], size: int, modified: float,
         return "late_pending" if now - modified < idle else "late"
     if record.get("chat"):
         return "legacy"
-    if not record.get("start"):
-        return "unknown_scope"
     return "pending" if now - modified < idle else "overdue"
 
 
@@ -2708,7 +2773,10 @@ def coverage(days: float, now: Optional[float] = None) -> dict[str, Any]:
             "receipts": len(sent),
             "duplicate_receipts": sum(1 for r in sent if r.get("duplicate")),
             "sent_bytes": sum(r.get("bytes", 0) for r in sent),
-            "seconds_from_answer": percentiles([r["at"] - r["answer_at"] for r in sent if r.get("answer_at")]),
+            "seconds_from_last_entry": percentiles([
+                r["at"] - (r.get("last_entry_at") or r["answer_at"])
+                for r in sent if r.get("last_entry_at") or r.get("answer_at")
+            ]),
             "seconds_from_eligible": percentiles([r["at"] - r["eligible_at"] for r in sent if r.get("eligible_at")]),
         }
     return report
@@ -2733,9 +2801,9 @@ def command_coverage(args: argparse.Namespace) -> None:
                            ("records whose file is gone", "records_without_file")):
             if found[key]:
                 print(f"  {found[key]:5}  {label}")
-        answer, eligible_s = found["seconds_from_answer"], found["seconds_from_eligible"]
-        print(f"  sent {found['sent_bytes']} bytes in {found['receipts']} receipts; seconds from the last answer "
-              f"p50 {answer['p50']} p95 {answer['p95']}, from becoming due p50 {eligible_s['p50']} p95 {eligible_s['p95']}")
+        last_entry, eligible_s = found["seconds_from_last_entry"], found["seconds_from_eligible"]
+        print(f"  sent {found['sent_bytes']} bytes in {found['receipts']} receipts; seconds from the last write "
+              f"p50 {last_entry['p50']} p95 {last_entry['p95']}, from becoming due p50 {eligible_s['p50']} p95 {eligible_s['p95']}")
 
 
 def current_start(env: Mapping[str, str]) -> dict[str, str]:

@@ -116,6 +116,11 @@ sessions going to okWOW?" for the current state.
 
 - **Private to you.** A captured session is your chat; other members cannot
   open it.
+- **Paused capture stays on your machine.** Lines written while capture was
+  paused are left out of the upload. A record with no timestamp, such as a
+  session title, is treated as paused when any pause falls between the timed
+  lines around it, so a pause during a long idle gap can leave a resumed
+  session without that title.
 - **Secrets stay on your machine.** API keys and tokens for the common cloud,
   AI and developer services, JWTs, passwords, connection strings, credentials
   in URLs and headers, and the output of commands and files that hold
@@ -133,7 +138,9 @@ sessions going to okWOW?" for the current state.
   them. If a turn crosses into another git repository that is excluded or
   unapproved, including one nested inside the start folder, or into a folder
   an explicit rule skips (including via a symlink), that turn and everything
-  after it are held locally. OS directories
+  after it are held locally. A git submodule of the approved repository stays
+  in scope, because its superproject is that repository; a plain nested clone
+  is still looked up. OS directories
   (`/dev`, `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/etc`, `/proc`,
   `/sys`), temp folders without a git repo, and non-repo dot-directories under
   `$HOME` or toolchain roots (`/opt`, `/nix`, `/Applications`) are ignored; git
