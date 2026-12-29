@@ -277,6 +277,24 @@ def main() -> int:
         check("an open turn that began during a pause is dropped, and earlier turns still export",
               kept_earlier, earlier_lines or "refused")
 
+        stale_open = sessions / "unified" / "stale-open-turn"
+        unified(stale_open)
+        stale_mtime = datetime(2026, 11, 1, 11, 10, tzinfo=timezone.utc).timestamp()
+        for root, _dirs, files in os.walk(stale_open):
+            for name in files:
+                os.utime(os.path.join(root, name), (stale_mtime, stale_mtime))
+        next_day_pause = [(datetime(2026, 11, 2, 10, 0, tzinfo=timezone.utc), None)]
+        stale_lines = []
+        try:
+            stale_sess = mod.Session(mod.APPS["vibe"], stale_open, pauses=next_day_pause)
+            stale_lines = stale_sess.lines
+            kept_stale = len(stale_lines) == 4 and "follow up" in stale_lines[-1]
+        except mod.CaptureError as error:
+            kept_stale = False
+            stale_lines = [str(error)]
+        check("a pause after the session files last changed does not refuse an open Vibe turn",
+              kept_stale, stale_lines or "refused")
+
         finished_title = sessions / "unified" / "finished-title"
         unified(finished_title, extra_meta={"title": "paused-first-prompt-leak"})
         write(finished_title / "generations/01/projection-state.json", {

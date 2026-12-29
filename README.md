@@ -163,8 +163,9 @@ sessions going to okWOW?" for the current state.
   unified sessions carry per-turn timestamps and drop any turn whose span
   overlaps a pause window. `meta.json` `end_time` is not a turn end. The
   latest turn stays open unless `latestTurn.completedAt` is set. A turn with
-  no recorded end that began before a pause is refused until the session has
-  ended.
+  no recorded end is refused when a pause starts after the turn began and no
+  later than the newest file write under the session folder. A pause that
+  starts after those files last changed does not refuse the upload.
 - **Only okWOW, only your sessions.** Capture talks only to okwow.ai over
   https and reads only the apps' own session files. It asks okWOW where a
   session goes, with only where it started, before reading the session's

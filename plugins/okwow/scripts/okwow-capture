@@ -1358,6 +1358,7 @@ class Session:
         else:
             entries = [entry for entry in app.entries(path) if isinstance(entry, dict)]
         if app.name == "vibe" and pauses:
+            newest = folder_newest_mtime(path)
             for entry in entries:
                 message = entry.get("message")
                 if (
@@ -1368,10 +1369,12 @@ class Session:
                 ):
                     raise CaptureError("capture was paused at some point and a Vibe turn carries no time")
                 began = entry_time(entry)
-                if entry.get("_end_open") and began and any(start > began for start, _ in pauses):
+                if entry.get("_end_open") and began and any(
+                    start > began and (newest is None or start <= newest)
+                    for start, _ in pauses
+                ):
                     raise CaptureError(
-                        "capture was paused after a Vibe turn began, and the turn has no recorded end; "
-                        "upload it once the session has ended"
+                        "capture was paused after a Vibe turn began, and the turn has no recorded end"
                     )
         flags = pause_flags(entries, pauses) if pauses and entries else [False] * len(entries)
         if start and policy_check and entries:
@@ -1583,6 +1586,24 @@ def vibe_meta(folder: Path) -> dict[str, Any]:
     if meta.get("parent_session_id") or meta.get("spawned_by_session_id"):
         raise CaptureError(f"{folder} is a Vibe child session and cannot be exported")
     return meta
+
+
+def folder_newest_mtime(folder: Path) -> Optional[datetime]:
+    newest = None
+    try:
+        for root, _dirs, files in os.walk(folder, followlinks=False):
+            for name in files:
+                try:
+                    mtime = os.stat(os.path.join(root, name), follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                if newest is None or mtime > newest:
+                    newest = mtime
+    except OSError:
+        return None
+    if newest is None:
+        return None
+    return datetime.fromtimestamp(newest, timezone.utc)
 
 
 def vibe_iso(value: Any) -> Optional[str]:
