@@ -51,8 +51,11 @@ class Fake:
     def __init__(self) -> None:
         self.decide: Callable[[Any], str] = lambda start: "send"
         self.reason = "rule"
+        self.offline = False
+        self.deleted = ""
         self.pauses: list[dict[str, Any]] = []
         self.space: dict[str, Any] | None = SPACE
+        self.space_for: Callable[[Any], dict[str, Any] | None] = lambda start: self.space
         self.settings_url = "https://app.example/settings/authorized-apps"
         self.on_settings: Callable[[], None] = lambda: None
         self.has_settings_tool = True
@@ -215,6 +218,9 @@ class Fake:
                 name = message["params"]["name"]
                 arguments = message["params"]["arguments"]
                 fake.calls.append({"name": name, "arguments": arguments, "token": token})
+                if fake.offline:
+                    self.close_connection = True
+                    return
                 self.rpc(message["id"], self.tool(name, arguments))
 
             def tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -234,7 +240,7 @@ class Fake:
                         return refuse(f"unexpected arguments: {sorted(arguments)}")
                     fake.on_settings()
                     action = fake.decide(start)
-                    return ok({"action": action, "in": fake.space if action == "send" else None,
+                    return ok({"action": action, "in": fake.space_for(start) if action == "send" else None,
                                "reason": None if action == "send" else fake.reason,
                                "settings_url": fake.settings_url, "pauses": fake.pauses})
                 if name in ("prepare_upload", "create_content") and "in" in arguments:
@@ -244,6 +250,8 @@ class Fake:
                 if name == "create_content" and set(arguments["session"]) - {"id", "label", "agent", "start"}:
                     return refuse(f"unexpected session fields: {sorted(arguments['session'])}")
                 if name == "prepare_upload":
+                    if fake.deleted and (arguments.get("session") or {}).get("id") == fake.deleted:
+                        return refuse("This session was deleted and cannot be imported again.")
                     return ok({"upload_id": "upload:1", "upload_url": fake.upload_url(fake.base),
                                "headers": {"Content-Type": "text/plain"}})
                 if name == "create_content":
@@ -845,11 +853,22 @@ def main() -> int:
 
         fake.reset()
         fake.pauses = [{"started_at": "2026-11-01T11:00:00+00:00", "ended_at": "2026-11-01T12:00:00+00:00"}]
+        def try_offline(source: Path, harness: str) -> None:
+            fake.offline = True
+            failed = home.capture("upload", str(source))
+            fake.offline = False
+            case(f"{harness} offline during pause sends no file",
+                 failed.returncode != 0 and not fake.puts and fake.tools() == ["get_session_capture"])
+            fake.reset()
+
         paused = home.projects / "s5p.jsonl"
         turns = [("2026-11-01T10:59:59.500Z", "before-the-pause"), ("2026-11-01T11:00:00.000Z", "during-the-pause"),
                  ("2026-11-01T12:00:00.000Z", "after-the-pause")]
         with paused.open("w") as f:
             for at, text in turns:
+                if text == "after-the-pause":
+                    f.flush()
+                    try_offline(paused, "claude")
                 for kind in ("user", "assistant"):
                     f.write(json.dumps({"type": kind, "sessionId": "s5p", "cwd": str(app), "timestamp": at,
                                         "message": {"role": kind, "content": f"{kind} {text}"}}) + "\n")
@@ -893,13 +912,15 @@ def main() -> int:
         codex_paused = home.codex_sessions / "rollout-c5p.jsonl"
         with codex_paused.open("w") as f:
             f.write(json.dumps({"type": "session_meta", "timestamp": "2026-11-01T11:05:00Z",
-                                "payload": {"id": "c5p", "cwd": str(app)}}) + "\n")
+                                "payload": {"id": "c5p", "cwd": str(app), "originator": "codex-during-pause-meta"}}) + "\n")
             f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:05:01Z",
                                 "payload": {"type": "message", "role": "user",
                                             "content": [{"type": "input_text", "text": "codex-during-pause"}]}}) + "\n")
             f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T11:59:59Z",
                                 "payload": {"type": "function_call", "call_id": "fc-pause-env",
                                             "name": "exec_command", "arguments": json.dumps({"cmd": "cat .env"})}}) + "\n")
+            f.flush()
+            try_offline(codex_paused, "codex")
             f.write(json.dumps({"type": "response_item", "timestamp": "2026-11-01T12:00:01Z",
                                 "payload": {"type": "function_call_output", "call_id": "fc-pause-env",
                                             "output": "CODEX_ENV_VALUE=never-upload-codex-paused-call"}}) + "\n")
@@ -916,6 +937,204 @@ def main() -> int:
              and "codex-during-pause" not in codex_sent
              and "never-upload-codex-paused-call" not in codex_sent,
              codex_body[-600:])
+
+        for harness, source, sid, allowed in (
+            ("claude", paused, "s5p", "after-the-pause"),
+            ("codex", codex_paused, "c5p", "codex-after-pause"),
+        ):
+            history = ("history", str(source), "--harness", harness, "--project", str(app),
+                       "--since", "2026-11-01", "--until", "2026-11-02")
+            fake.reset()
+            home.capture(*history)
+            case(f"{harness} history requires confirmation locally", not fake.calls and not fake.puts)
+            fake.has_settings_tool = False
+            offline = home.capture(*history, "--confirm")
+            case(f"{harness} history cannot send without pause settings",
+                 offline.returncode != 0 and not fake.puts and "get_session_capture" in fake.tools())
+            fake.has_settings_tool = True
+            for command in (("upload", str(source)), (*history, "--confirm")):
+                fake.reset()
+                result = home.capture(*command)
+                wire = json.dumps([c["arguments"] for c in fake.calls]) + b"".join(fake.puts).decode()
+                case(f"{harness} {command[0]} after restart omits paused metadata, calls, results and summaries",
+                     result.returncode == 0 and len(fake.puts) == 1 and allowed.encode() in fake.puts[0]
+                     and all(word not in wire for word in ("during-the-pause", "title-early-in-the-pause",
+                             "summary-restating-the-pause", "codex-during-pause", "never-upload", "pause-env")),
+                     fake.tools())
+                fake.reset()
+                fake.deleted = sid
+                home.capture(*command)
+                case(f"{harness} {command[0]} checks deletion before PUT",
+                     "prepare_upload" in fake.tools() and not fake.puts and "create_content" not in fake.tools())
+                fake.deleted = ""
+            for option, value in (("--project", str(secret)), ("--since", "2026-11-02"), ("--until", "2026-10-31")):
+                fake.reset()
+                changed = list(history)
+                changed[changed.index(option) + 1] = value
+                home.capture(*changed, "--confirm")
+                case(f"{harness} history respects {option}", not fake.puts and "prepare_upload" not in fake.tools())
+
+        fake.reset()
+        child = home.codex_sessions / "rollout-child.jsonl"
+        meta, *lines = codex_paused.read_text().splitlines()
+        child_meta = json.loads(meta)
+        child_meta["payload"]["source"] = {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}
+        child.write_text("\n".join([json.dumps(child_meta), *lines]) + "\n")
+        home.capture("history", str(child), "--harness", "codex", "--project", str(app),
+                     "--since", "2026-11-01", "--until", "2026-11-02", "--confirm")
+        case("history holds a Codex child even when its project is approved", not fake.puts)
+        child.unlink()
+        private = app / "excluded-history"
+        private.mkdir()
+        fake.decide = lambda start: "skip" if start.get("folder") in (real(private), real(secret)) else "send"
+        link = app / "outside-history"
+        link.symlink_to(secret, target_is_directory=True)
+        for label, fields in (("unknown", {"cwd": ""}), ("symlink", {"cwd": str(link)}),
+                              ("excluded subfolder", {"cwd": str(private)}), ("mixed ids", {"sessionId": "deleted"}),
+                              ("undated", {"timestamp": None}), ("child", {"isSidechain": True})):
+            fake.reset()
+            path = home.projects / f"held-{label}.jsonl"
+            record = {"type": "user", "sessionId": path.stem, "cwd": str(app),
+                      "timestamp": "2026-11-01T14:00:00Z", "message": {"role": "user", "content": "held-history"}}
+            path.write_text(json.dumps(record) + "\n" + json.dumps({**record, **fields}) + "\n")
+            home.capture("history", str(path), "--harness", "claude", "--project", str(app),
+                         "--since", "2026-11-01", "--until", "2026-11-02", "--confirm")
+            case(f"history holds {label} scope even with a permitted first turn",
+                 not fake.puts and "prepare_upload" not in fake.tools())
+            if label == "excluded subfolder":
+                fake.reset()
+                home.capture("upload", str(path))
+                case("manual upload holds the turn in a denied subfolder of an approved repository",
+                     len(fake.puts) == 1 and fake.puts[0].count(b"held-history") == 1)
+            path.unlink()
+        fake.decide = lambda start: "send"
+
+        def claude_turns(name: str, cwd: Path, *blocks: dict[str, Any], title: str = "") -> Path:
+            path = home.projects / f"{name}.jsonl"
+            record = {"type": "user", "sessionId": name, "cwd": str(cwd), "timestamp": "2026-11-01T15:00:00Z",
+                      "message": {"role": "user", "content": f"{name}-first-turn"}}
+            lines = [record, {**record, "type": "assistant", "timestamp": "2026-11-01T15:00:02Z",
+                              "message": {"role": "assistant", "content": f"{name}-first-answer"}}]
+            if title:
+                lines.append({"type": "custom-title", "customTitle": title, "sessionId": name})
+            lines.append({**record, "timestamp": "2026-11-01T15:00:04Z",
+                          "message": {"role": "user", "content": f"{name}-tool-turn"}})
+            lines.append({**record, "type": "assistant", "timestamp": "2026-11-01T15:00:05Z",
+                          "message": {"role": "assistant", "content": list(blocks)}})
+            lines.append({**record, "timestamp": "2026-11-01T15:01:00Z",
+                          "message": {"role": "user", "content": f"{name}-after-the-tools"}})
+            path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+            return path
+
+        def tool(name: str, **arguments: str) -> dict[str, Any]:
+            return {"type": "tool_use", "id": f"tu-{len(arguments)}-{name}", "name": name, "input": arguments}
+
+        fake.reset()
+        subfolder = app / "packages" / "api"
+        subfolder.mkdir(parents=True)
+        fake.decide = lambda start: "send" if start.get("folder") == real(subfolder) else "skip"
+        fake.reason = "unapproved"
+        rooted = claude_turns("s-sub-root", subfolder, tool("Read", file_path=str(app / "README.md")))
+        home.capture("upload", str(rooted))
+        case("a session started in a repository subfolder sends after it reads the repository root",
+             len(fake.puts) == 1 and b"s-sub-root-after-the-tools" in fake.puts[0]
+             and not home.state()["sessions"].get("claude:s-sub-root", {}).get("held_reason"), fake.tools())
+        fake.reason = "rule"
+        fake.decide = lambda start: "send"
+
+        fake.reset()
+        elsewhere = home.repo("elsewhere", "git@github.com:acme/elsewhere.git")
+        other_space = {"id": "space:33333333-3333-3333-3333-333333333333", "label": "Other team"}
+        fake.space_for = lambda start: other_space if start.get("folder") == real(elsewhere) else SPACE
+        crossing = claude_turns("s-other-space", app, tool("Read", file_path=str(elsewhere / "notes.md")))
+        home.fire("SessionEnd", "s-other-space", crossing, app)
+        wait(lambda: "create_content" in fake.tools())
+        case("a turn reading a repository that okWOW files in another space is held",
+             len(fake.puts) == 1 and b"s-other-space-first-turn" in fake.puts[0]
+             and b"s-other-space-after-the-tools" not in fake.puts[0]
+             and home.state()["sessions"].get("claude:s-other-space", {}).get("held_reason") == "mixed_project",
+             fake.puts)
+        fake.reset()
+        home.capture("sweep", "--idle-minutes", "0", "--only", "claude:s-other-space")
+        case("sweep does not send again a session held at a repository in another space",
+             not fake.puts and "prepare_upload" not in fake.tools(), fake.tools())
+        fake.reset()
+        refused = home.capture("history", str(crossing), "--harness", "claude", "--project", str(app),
+                               "--since", "2026-11-01", "--until", "2026-11-02", "--confirm")
+        case("history refuses a session reaching a repository in another space and names its folder",
+             not fake.puts and real(elsewhere) in refused.stderr, refused.stderr)
+        fake.space_for = lambda start: fake.space
+
+        fake.reset()
+        neutral = claude_turns("s-neutral-history", app, tool("Bash", command="ls /tmp && cat /usr/share/dict/words"),
+                               tool("Read", file_path="/usr/bin/python3"), title="history-title-kept")
+        sent = home.capture("history", str(neutral), "--harness", "claude", "--project", str(app),
+                            "--since", "2026-11-01", "--until", "2026-11-02", "--confirm")
+        case("history sends a session that read /tmp and /usr, as automatic capture does",
+             sent.returncode == 0 and len(fake.puts) == 1 and b"s-neutral-history-after-the-tools" in fake.puts[0],
+             sent.stderr)
+        case("history keeps a title set between dated turns",
+             call(fake, "create_content").get("title") == "history-title-kept", call(fake, "create_content"))
+        case("history logs its receipt locally",
+             "history claude:s-neutral-history: uploaded as chat:" in home.log()
+             and home.state()["sessions"].get("claude:s-neutral-history", {}).get("receipt", {}).get("history"),
+             home.log()[-300:])
+
+        fake.reset()
+        stale = claude_turns("s-stale", app)
+        month_ago = time.time() - 40 * 86400
+        os.utime(stale, (month_ago, month_ago))
+        old = home.capture("upload", str(stale))
+        case("upload refuses a session last written more than 30 days ago and points to history",
+             old.returncode != 0 and not fake.calls and "history" in old.stderr, old.stderr)
+
+        fake.reset()
+        gone = claude_turns("s-gone", app)
+        fake.deleted = "s-gone"
+        home.fire("SessionEnd", "s-gone", gone, app)
+        wait(lambda: "skip claude:s-gone" in home.log())
+        record = home.state()["sessions"].get("claude:s-gone", {})
+        case("a session okWOW refuses as deleted is skipped as deleted, not failed",
+             not fake.puts and record.get("skip_reason") == "deleted" and "error claude:s-gone" not in home.log()
+             and home.coverage_states().get("excluded_deleted") == 1, {"record": record, "log": home.log()[-300:]})
+        with gone.open("a") as f:
+            f.write(json.dumps({"type": "user", "sessionId": "s-gone", "cwd": str(app),
+                                "timestamp": "2026-11-01T16:00:00Z",
+                                "message": {"role": "user", "content": "written after the deletion"}}) + "\n")
+        fake.reset()
+        home.capture("sweep", "--idle-minutes", "0", "--only", "claude:s-gone")
+        case("a session deleted in okWOW is not offered to okWOW again", "prepare_upload" not in fake.tools(),
+             fake.tools())
+        fake.deleted = ""
+
+        for label, cwd, sends in (("an approved subfolder", subfolder, True),
+                                  ("a removed folder inside the repository", app / "removed-worktree", True),
+                                  ("a folder that no longer exists elsewhere", home.dir / "gone-elsewhere", False)):
+            fake.reset()
+            rollout = home.codex_sessions / f"rollout-turn-context-{len(label)}.jsonl"
+            rollout.write_text("".join(json.dumps(line) + "\n" for line in (
+                {"type": "session_meta", "timestamp": "2026-11-01T15:00:00Z",
+                 "payload": {"id": f"tc-{len(label)}", "cwd": str(app)}},
+                {"type": "response_item", "timestamp": "2026-11-01T15:00:01Z",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "codex-before-the-move"}]}},
+                {"type": "response_item", "timestamp": "2026-11-01T15:00:01Z",
+                 "payload": {"type": "message", "role": "assistant",
+                             "content": [{"type": "output_text", "text": "codex-answer-before-the-move"}]}},
+                {"type": "response_item", "timestamp": "2026-11-01T15:00:02Z",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "codex-turn-that-moves"}]}},
+                {"type": "turn_context", "timestamp": "2026-11-01T15:00:02Z", "payload": {"cwd": str(cwd)}},
+                {"type": "response_item", "timestamp": "2026-11-01T15:00:03Z",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "codex-after-the-move"}]}},
+            )))
+            home.capture("upload", str(rollout))
+            body = b"".join(fake.puts)
+            case(f"a Codex turn moving to {label} {'sends' if sends else 'is held'}",
+                 len(fake.puts) == 1 and b"codex-before-the-move" in body
+                 and (b"codex-after-the-move" in body) == sends, body[-300:])
+            rollout.unlink()
 
         fake.reset()
         wholly = home.projects / "s5w.jsonl"
@@ -1447,6 +1666,7 @@ def main() -> int:
         write_vibe(vibe_clean, app, f"Vibe {secrets['gh']}", [
             ("t0", 1793529000000, 1793529300000, [{"role": "user", "content": [{"type": "text", "text": "vibe-clean-only"}]}]),
         ])
+        os.utime(vibe_clean, (month_ago, month_ago))
         vibe_clean_up = home.capture("upload", "--harness", "vibe", str(vibe_clean))
         vibe_clean_sent = json.dumps([c["arguments"] for c in fake.calls]) + b"".join(fake.puts).decode()
         case("a clean Vibe upload keeps its redacted meta title",
@@ -1454,6 +1674,16 @@ def main() -> int:
              and "[REDACTED" in (call(fake, "create_content").get("title") or "")
              and secrets["gh"] not in vibe_clean_sent,
              {"rc": vibe_clean_up.returncode, "create": call(fake, "create_content")})
+
+        fake.reset()
+        for entry in vibe_clean.rglob("*"):
+            if entry.is_file():
+                os.utime(entry, (month_ago, month_ago))
+        os.utime(vibe_clean, None)
+        stale_vibe = home.capture("upload", "--harness", "vibe", str(vibe_clean))
+        case("old Vibe files stay local even when their folder is recent",
+             stale_vibe.returncode != 0 and not fake.calls and "30 days" in stale_vibe.stderr
+             and "okwow-capture history" not in stale_vibe.stderr, stale_vibe.stderr)
 
         fake.reset()
         vibe_mixed = vibe_root / "v5m"

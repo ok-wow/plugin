@@ -1,7 +1,7 @@
 ---
 name: capture
 description: Use when the user asks about okWOW session capture (for example "are my sessions going to okWOW?", "send this repo's sessions to Engineering", "stop syncing this folder", "where do this folder's sessions go?", "upload this session now"). Checks, connects, changes or runs okWOW session capture.
-argument-hint: "[status | connect | rules | upload]"
+argument-hint: "[status | connect | rules | upload | history]"
 ---
 
 # okWOW session capture
@@ -75,12 +75,32 @@ To stop one app on this computer only, run its `login` command with
 
 `python3 "$CAPTURE" upload <session file>`, where the session file is the one
 your app keeps for the session. Add `--dry-run` to inspect the locally redacted
-session offline (server pause windows are applied only during upload).
+session offline (server pause windows are applied only during upload). It
+refuses a session last written more than 30 days ago. For Claude Code and
+Codex, use the older session instructions below. If the user deleted a session
+in okWOW, explain that the deletion is permanent and do not retry it.
 
-Mistral Vibe sessions are sent only this way, with no hooks. Sign in once with
+Mistral Vibe sessions are sent only this way, with no hooks. If the newest
+file in the folder is over 30 days old, only local export with `--dry-run`
+is available. Sign in once with
 `python3 "$CAPTURE" login --agent vibe`, then pass the session's folder, under
 `~/.vibe/logs/session`, and `--harness vibe`. With `--dry-run`, standard output
 is the session as one JSONL file. Subagent sessions and compacted sessions are
 refused.
+
+## Send an older session
+
+For a Claude Code or Codex session that automatic capture never sent, first
+agree with the user on the agent, the project (its repository root, or its
+start folder outside git) and a period of UTC dates; suggest the last 30
+days. Name all three and get the user's yes, then run
+`python3 "$CAPTURE" history <session file> --harness claude|codex --project <path> --since YYYY-MM-DD --until YYYY-MM-DD --confirm`.
+Without `--confirm` it sends nothing. It checks folders as automatic capture
+does, so reads of system and temp folders do not count. It refuses the whole
+session when any part falls outside that agent, project or period, cannot be
+dated, has an unknown working directory, reaches a folder automatic capture
+would hold or one filed in another space, or comes from a subagent; the error
+names the folder. Report the refusal as it is, and never widen the period or
+project to get a session through without asking.
 
 If capture seems to fail, its log is `~/.local/state/okwow/capture.log`.
