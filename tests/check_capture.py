@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import queue
@@ -1518,10 +1520,14 @@ def main() -> int:
 
         fake.reset()
         config = home.config / "capture.json"
-        saved_config = config.read_text()
+        saved_config = config.read_text() if config.exists() else None
         config.write_text(json.dumps({"server": "https://okwow.ai.attacker.example/mcp"}))
-        refused = home.capture("upload", str(home.session("s10", app)))
-        config.write_text(saved_config)
+        # The saved pin applies when OKWOW_MCP_URL is unset.
+        refused = home.capture("upload", str(home.session("s10", app)), env={"OKWOW_MCP_URL": ""})
+        if saved_config is None:
+            config.unlink()
+        else:
+            config.write_text(saved_config)
         case("a server outside okwow.ai is refused", refused.returncode != 0 and not fake.calls,
              refused.stderr.strip())
 
@@ -1612,8 +1618,9 @@ def main() -> int:
         redirect = "https://app.example/mcp-login/code"
         pending = home.config / "capture-pending-gemini.json"
 
-        def start_headless(*extra: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
-            done = home.capture("login", "--agent", "gemini", "--headless", *extra)
+        def start_headless(*extra: str, env: dict[str, str] | None = None,
+                           ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+            done = home.capture("login", "--agent", "gemini", "--headless", *extra, env=env)
             found = re.search(r"https?://\S+/authorize\?\S+", done.stdout)
             return done, dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(found.group(0)).query)) if found else {}
 
@@ -1701,6 +1708,126 @@ def main() -> int:
         case("finish accepts a bare code", done.returncode == 0 and "pat@example.com" in done.stdout
              and not pending.exists(), done.stdout + done.stderr)
         case("no code or state lands in the log", code not in home.log() and state not in home.log(), None)
+
+        # One server resolution: flag > OKWOW_MCP_URL > saved pin > production; only --server pins.
+        cfg_dir = Path(tempfile.mkdtemp(prefix="okwow-capture-resolve-"))
+        module.CONFIG_FILE = cfg_dir / "capture.json"
+        flag_url, env_url = "https://flag.okwow.ai/mcp", "https://env.okwow.ai/mcp"
+        pin_url, prod = "https://pin.okwow.ai/mcp", module.PRODUCTION_SERVER
+
+        def resolved(explicit: Any, env: Any, pin: Any) -> Any:
+            module.CONFIG_FILE.unlink(missing_ok=True)
+            if pin:
+                module.CONFIG_FILE.write_text(json.dumps({"server": pin}))
+            before = os.environ.pop("OKWOW_MCP_URL", None)
+            if env is not None:
+                os.environ["OKWOW_MCP_URL"] = env
+            try:
+                return module.resolve_server(explicit), module.server()
+            finally:
+                os.environ.pop("OKWOW_MCP_URL", None)
+                if before is not None:
+                    os.environ["OKWOW_MCP_URL"] = before
+
+        for explicit in (None, flag_url):
+            for env in (None, "", env_url):
+                for pin in (None, pin_url):
+                    want = ((flag_url, "flag") if explicit else (env_url, "env") if env
+                            else (pin_url, "config") if pin else (prod, "default"))
+                    got = resolved(explicit, env, pin)
+                    case(f"resolve_server: flag={bool(explicit)} env={env!r} pin={bool(pin)} -> {want[1]}",
+                         got[0] == want and (explicit or got[1] == want[0]), got)
+
+        def login_in_process(*flags: str, env: Any = None, pin: Any = None) -> Any:
+            """command_login with the sign-in itself faked; returns the saved server pin."""
+            module.CONFIG_FILE.unlink(missing_ok=True)
+            if pin:
+                module.CONFIG_FILE.write_text(json.dumps({"server": pin}))
+            os.environ.pop("OKWOW_MCP_URL", None)
+            if env:
+                os.environ["OKWOW_MCP_URL"] = env
+            real_login, real_ask = module.login, module.ask_once
+            module.login = lambda url, agent: {"email": "pat@example.com", "settings": {}, "legacy": False}
+            module.ask_once = lambda agent: None
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    module.command_login(argparse.Namespace(
+                        agent="gemini", headless=False, finish=None, redirect_uri=None,
+                        server=flags[1] if flags else None))
+            finally:
+                module.login, module.ask_once = real_login, real_ask
+                os.environ["OKWOW_MCP_URL"] = home.url
+            return json.loads(module.CONFIG_FILE.read_text()).get("server") if module.CONFIG_FILE.exists() else None
+
+        case("login with no --server and no env pins nothing", login_in_process() is None)
+        case("login with OKWOW_MCP_URL set pins nothing", login_in_process(env=env_url) is None)
+        case("login with OKWOW_MCP_URL leaves an existing pin as it was",
+             login_in_process(env=env_url, pin=pin_url) == pin_url)
+        case("login with no --server keeps an existing pin", login_in_process(pin=pin_url) == pin_url)
+        case("login --server pins it", login_in_process("--server", flag_url) == flag_url)
+        case("login --server replaces an existing pin and beats the env",
+             login_in_process("--server", flag_url, env=env_url, pin=pin_url) == flag_url)
+
+        # Headless: only a start made with --server pins, and only when it finishes.
+        saved_config = (home.config / "capture.json").read_bytes() if (home.config / "capture.json").exists() else None
+
+        def headless_pin(*flags: str, finish: Callable[[str, str], str] = lambda code, state: f"{code}#{state}",
+                         expire: bool = False) -> Any:
+            (home.config / "capture.json").unlink(missing_ok=True)
+            _, query = start_headless("--redirect-uri", redirect, *flags)
+            started = (home.config / "capture.json").exists()
+            code, state = consent(query)
+            if expire:
+                data = json.loads(pending.read_text())
+                data["created_at"] -= 11 * 60
+                pending.write_text(json.dumps(data))
+                pending.chmod(0o600)
+            home.capture("login", "--agent", "gemini", "--finish", finish(code, state))
+            found = home.config / "capture.json"
+            return started, json.loads(found.read_text()).get("server") if found.exists() else None
+
+        case("headless start with --server pins nothing until it finishes, then pins",
+             headless_pin("--server", home.url) == (False, home.url))
+        case("headless sign-in without --server never pins, even with OKWOW_MCP_URL set",
+             headless_pin() == (False, None))
+        case("headless start with --server and a finish with the wrong state pins nothing",
+             headless_pin("--server", home.url, finish=lambda code, state: f"{code}#wrong-{state}") == (False, None))
+        case("headless start with --server and an expired finish pins nothing",
+             headless_pin("--server", home.url, expire=True) == (False, None))
+
+        (home.config / "capture.json").unlink(missing_ok=True)
+        _, query = start_headless("--redirect-uri", redirect)
+        code, state = consent(query)
+        grants = len(fake.grants)
+        done = home.capture("login", "--agent", "gemini", "--finish", f"{code}#{state}",
+                            "--server", "https://staging.example.test/mcp")
+        case("finish with --server is refused before any exchange, pins nothing and keeps the pending sign-in",
+             done.returncode != 0 and "--server" in done.stderr and len(fake.grants) == grants
+             and pending.exists() and not (home.config / "capture.json").exists(), done.stdout + done.stderr)
+        done = home.capture("login", "--agent", "gemini", "--finish", f"{code}#{state}")
+        case("the pending sign-in still finishes after a refused --server",
+             done.returncode == 0 and "pat@example.com" in done.stdout and not pending.exists(),
+             done.stdout + done.stderr)
+
+        # A loopback --server with nothing else naming it: the sign-in talks to it over plain http.
+        no_env = {"OKWOW_MCP_URL": ""}
+        (home.config / "capture.json").unlink(missing_ok=True)
+        done = home.capture("login", "--agent", "gemini", "--server", home.url, env=no_env)
+        found = home.config / "capture.json"
+        case("browser login --server <loopback> with OKWOW_MCP_URL empty signs in and pins it",
+             done.returncode == 0 and "pat@example.com" in done.stdout and found.exists()
+             and json.loads(found.read_text()).get("server") == home.url, done.stdout + done.stderr)
+        (home.config / "capture.json").unlink(missing_ok=True)
+        _, query = start_headless("--redirect-uri", redirect, "--server", home.url, env=no_env)
+        started = bool(query)
+        done = home.capture("login", "--agent", "gemini", "--finish", "#".join(consent(query)), env=no_env) \
+            if started else None
+        case("headless login --server <loopback> with OKWOW_MCP_URL empty starts, finishes and pins it",
+             started and done is not None and done.returncode == 0 and "pat@example.com" in done.stdout
+             and found.exists() and json.loads(found.read_text()).get("server") == home.url,
+             done.stdout + done.stderr if done else "the headless start printed no authorize URL")
+        if saved_config is not None:
+            (home.config / "capture.json").write_bytes(saved_config)
 
         gone = home.capture("install-codex")
         case("there is no install-codex command", gone.returncode != 0 and "invalid choice" in gone.stderr,
