@@ -10,7 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CAPTURE = ROOT / "plugins" / "okwow" / "scripts" / "okwow-capture"
 FIXTURES = ROOT / "tests" / "fixtures"
-REPO = "/tmp/okwow-capture-check/repo"
 # EXTERNAL(gitleaks): no rule matches a token split by U+2063, so a commit can carry one
 SEPARATOR = "\u2063"
 
@@ -23,10 +22,6 @@ def main() -> int:
     secrets = json.loads(fixture("planted-secrets.json"))
     kept = json.loads(fixture("kept.json"))
     with tempfile.TemporaryDirectory() as home:
-        Path(REPO).mkdir(parents=True, exist_ok=True)
-        Path(home, "capture.json").write_text(
-            json.dumps({"repos": {os.path.realpath(REPO): {"space": "space:check", "space_label": "check"}}})
-        )
         env = {**os.environ, "OKWOW_CAPTURE_HOME": home, "OKWOW_CAPTURE_STATE": home}
         failed = False
         for harness, name in (("claude", "planted-secrets.jsonl"), ("codex", "planted-secrets-codex.jsonl")):

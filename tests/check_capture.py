@@ -24,15 +24,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
+from check_redaction import fixture
+
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "okwow"
-FIXTURES = ROOT / "tests" / "fixtures"
-# EXTERNAL(gitleaks): no rule matches a token split by U+2063, so a commit can carry one
-SEPARATOR = "\u2063"
-
-
-def fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8").replace(SEPARATOR, "")
 SPACE = {"id": "space:11111111-1111-1111-1111-111111111111", "label": "My Workspace"}
 START_FIELDS = {"folder", "repository", "repository_root", "project"}
 
@@ -415,9 +410,8 @@ class Home:
         if app == "codex":
             # EXTERNAL(Codex): hooks also get fields like these; its hook schema fixes
             # SessionEnd's reason to "other"
-            # TODO: send "reason": "other", so that the fixture matches what Codex sends
             payload.update({"SessionStart": {"source": "startup", "model": "gpt-5", "permission_mode": "default"},
-                            "SessionEnd": {"reason": "exit"},
+                            "SessionEnd": {"reason": "other"},
                             "Stop": {"turn_id": "t1", "last_assistant_message": "done", "stop_hook_active": False},
                             }.get(event, {}))
         if app == "claude":
